@@ -3,6 +3,8 @@ from typing import List, Optional, Tuple
 
 from rapidfuzz import fuzz
 
+from src.normalization import canonicalize_generic_url
+
 
 class ProjectDeduplicator:
     def __init__(
@@ -21,6 +23,14 @@ class ProjectDeduplicator:
         if not isinstance(value, str):
             return ""
         return " ".join(value.strip().lower().split())
+
+    @classmethod
+    def _normalize_url(cls, value: Optional[str]) -> str:
+        """Canonicalize HTTP(S) URLs so tracking params/www/slashes match."""
+        canonical = canonicalize_generic_url(value)
+        if canonical:
+            return canonical
+        return cls._clean(value)
 
     def generate_content_hash(
         self,
@@ -51,7 +61,7 @@ class ProjectDeduplicator:
         3. Fuzzy title similarity, with description verification
            whenever both descriptions are available.
         """
-        new_url = self._clean(new_project.get("original_url"))
+        new_url = self._normalize_url(new_project.get("original_url"))
         new_title = self._clean(new_project.get("title"))
         new_description = self._clean(
             new_project.get("description")
@@ -71,7 +81,7 @@ class ProjectDeduplicator:
         )
 
         for existing in existing_projects:
-            existing_url = self._clean(
+            existing_url = self._normalize_url(
                 existing.get("original_url")
             )
 

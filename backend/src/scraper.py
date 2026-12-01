@@ -17,8 +17,10 @@ from src.extraction_schema import (
     save_projects_csv,
     save_projects_json,
 )
+from src.project_validator import validate_project
 from src.supabase_mapper import map_project_to_supabase
 from src.truelancer_parser import (
+    canonicalize_url,
     parse_truelancer_html,
     parse_truelancer_json,
 )
@@ -611,6 +613,25 @@ def send_projects_to_api(
             continue
 
         try:
+            validation_target = ExtractedProject(
+                **{
+                    **project.to_dict(),
+                    "posted_date": (
+                        None
+                        if project.posted_date == NOT_SPECIFIED
+                        else project.posted_date
+                    ),
+                    "deadline": (
+                        None
+                        if project.deadline == NOT_SPECIFIED
+                        else project.deadline
+                    ),
+                }
+            )
+            validation_errors = validate_project(validation_target)
+            if validation_errors:
+                raise ValueError("; ".join(validation_errors))
+
             payload = map_project_to_supabase(project, source_id)
 
             is_duplicate, duplicate_reason = deduplicator.is_duplicate(
@@ -856,8 +877,14 @@ def scrape_truelancer_pages(
     current_url = start_url
     projects = []
     seen_urls = set()
+    visited_page_urls = set()
 
     for page_number in range(max_pages):
+        if current_url in visited_page_urls:
+            print("[INFO] Pagination stopped to avoid revisiting a page URL.")
+            break
+        visited_page_urls.add(current_url)
+
         if page_number > 0 and min_request_interval > 0:
             sleep_function(min_request_interval)
 
@@ -872,12 +899,17 @@ def scrape_truelancer_pages(
 
         for project in page_projects:
             project_url = project.original_url
+            dedup_key = (
+                canonicalize_url(project_url) or project_url
+                if project_url
+                else None
+            )
 
-            if project_url and project_url in seen_urls:
+            if dedup_key and dedup_key in seen_urls:
                 continue
 
-            if project_url:
-                seen_urls.add(project_url)
+            if dedup_key:
+                seen_urls.add(dedup_key)
 
             projects.append(project)
 
