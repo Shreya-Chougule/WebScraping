@@ -1,20 +1,42 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import './App.css';
-
-const API_BASE_URL = (
-  process.env.REACT_APP_API_BASE_URL || 'http://127.0.0.1:8000'
-).replace(/\/$/, '');
+import { createApiClient } from './services/apiClient';
+import { StatusBanner } from './components/FeedbackStates';
+import TeamPage from './pages/TeamPage';
+import AutomationSettingsPage from './pages/AutomationSettingsPage';
+import NotificationsPage from './pages/NotificationsPage';
+import QualifiedLeadsPage from './pages/QualifiedLeadsPage';
+import AssignmentsPage from './pages/AssignmentsPage';
+import ProjectDetailModal from './components/ProjectDetailModal';
+import { DashboardDistributions } from './components/DashboardDistributions';
+import KeyboardScrollableTable from './components/KeyboardScrollableTable';
+import AIAssistantPage from './pages/AIAssistantPage';
+import ChatbotWidget from './components/ChatbotWidget';
+import {
+  expectArrayResponse,
+  expectDashboardAnalytics,
+  expectDailyOpportunitiesResponse,
+  expectNotificationList,
+  expectSchedulerStatus,
+} from './services/responseValidation';
 
 const PAGE_SIZE = 50;
+const SCRAPING_RUNS_PAGE_SIZE = 50;
 const THEME_STORAGE_KEY = 'scrapescout_theme';
 
 const NAV_ITEMS = [
   { id: 'dashboard', label: 'Dashboard', icon: '📊' },
+  { id: 'assistant', label: 'AI Assistant', icon: '✦' },
   { id: 'projects', label: 'Projects', icon: '💼' },
+  { id: 'qualified', label: 'Qualified Leads', icon: '🎯' },
+  { id: 'assignments', label: 'Assignments', icon: '📌' },
   { id: 'sources', label: 'Sources', icon: '🔌' },
   { id: 'scheduler', label: 'Scheduler', icon: '⏰' },
   { id: 'activity', label: 'Scraping Activity', icon: '📋' },
   { id: 'exports', label: 'Exports', icon: '📥' },
+  { id: 'notifications', label: 'Notifications', icon: '🔔' },
+  { id: 'team', label: 'Team', icon: '👥' },
+  { id: 'automation', label: 'Automation', icon: '🤖' },
   { id: 'settings', label: 'Settings', icon: '⚙️' },
 ];
 
@@ -52,6 +74,10 @@ const PLANNED_SOURCES = [
 ];
 
 const PAGE_META = {
+  assistant: {
+    title: 'AI Assistant',
+    subtitle: 'Explore the ScrapeScout assistant interface. Replies are local demo content and do not use live project data.',
+  },
   dashboard: {
     title: 'Dashboard Overview',
     subtitle: 'Monitor freelance lead discovery, source health, and manual Truelancer runs.',
@@ -59,6 +85,14 @@ const PAGE_META = {
   projects: {
     title: 'Discovered Projects',
     subtitle: 'Search, filter, inspect, and manage collected freelance opportunities.',
+  },
+  qualified: {
+    title: 'Qualified Leads',
+    subtitle: 'Compare backend keyword confidence against mock commercial fit explanations.',
+  },
+  assignments: {
+    title: 'Team Assignments & Availability',
+    subtitle: 'Preview team availability and project ownership (Demo / Mock Data — Pending Backend API).',
   },
   sources: {
     title: 'Data Sources',
@@ -76,6 +110,18 @@ const PAGE_META = {
     title: 'Exports',
     subtitle: 'Download filtered freelance project opportunities in CSV or Excel format.',
   },
+  notifications: {
+    title: 'Notifications Center',
+    subtitle: 'Review user-specific alerts, system broadcasts, and read receipts.',
+  },
+  team: {
+    title: 'Team Management',
+    subtitle: 'View registered ScrapeScout accounts and role permissions (Admin only).',
+  },
+  automation: {
+    title: 'Automation Settings',
+    subtitle: 'Manage scraping sources, classification keywords, and manual fetch options.',
+  },
   settings: {
     title: 'Settings',
     subtitle: 'Manage your workspace appearance, account profile, and regional defaults.',
@@ -92,6 +138,12 @@ function App() {
   // Navigation State
   const [activePage, setActivePage] = useState('dashboard');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const mobileMenuButtonRef = useRef(null);
+  const sidebarRef = useRef(null);
+  const mainWorkspaceRef = useRef(null);
+  const firstSidebarItemRef = useRef(null);
+  const sidebarCloseFocusTargetRef = useRef(null);
+  const notificationButtonRef = useRef(null);
 
   // Authentication State
   const [token, setToken] = useState(() => localStorage.getItem('scrapescout_token') || '');
@@ -115,19 +167,33 @@ function App() {
   const [notifications, setNotifications] = useState([]);
   const [unreadNotifsCount, setUnreadNotifsCount] = useState(0);
   const [notifsLoading, setNotifsLoading] = useState(false);
+  const [notifsError, setNotifsError] = useState('');
 
   // Projects, Sources, Runs & Analytics State
   const [projects, setProjects] = useState([]);
+  const [projectsError, setProjectsError] = useState('');
   const [allProjects, setAllProjects] = useState([]);
+  const [allProjectsStatus, setAllProjectsStatus] = useState('not_loaded');
+  const [allProjectsError, setAllProjectsError] = useState('');
+  const [selectedProject, setSelectedProject] = useState(null);
   const [sources, setSources] = useState([]);
+  const [sourcesLoading, setSourcesLoading] = useState(false);
+  const [sourcesError, setSourcesError] = useState('');
   const [scrapingRuns, setScrapingRuns] = useState([]);
   const [runsLoading, setRunsLoading] = useState(false);
+  const [runsError, setRunsError] = useState('');
+  const [runsOffset, setRunsOffset] = useState(0);
+  const [hasMoreRuns, setHasMoreRuns] = useState(false);
   const [analytics, setAnalytics] = useState(null);
+  const [analyticsError, setAnalyticsError] = useState('');
 
   // Recurring Scheduler State
   const [schedules, setSchedules] = useState([]);
   const [schedulesLoading, setSchedulesLoading] = useState(false);
+  const [schedulesUnavailable, setSchedulesUnavailable] = useState(false);
   const [schedulerStatus, setSchedulerStatus] = useState({ scheduler_enabled: false, running: false });
+  const [schedulerStatusLoading, setSchedulerStatusLoading] = useState(false);
+  const [schedulerStatusError, setSchedulerStatusError] = useState('');
   const [scheduleError, setScheduleError] = useState('');
   const [savingSchedule, setSavingSchedule] = useState(false);
   const [editingScheduleId, setEditingScheduleId] = useState(null);
@@ -187,6 +253,97 @@ function App() {
   const [dailyData, setDailyData] = useState(null);
   const [dailyLoading, setDailyLoading] = useState(false);
   const [dailyError, setDailyError] = useState('');
+  const [showAllDailyProjects, setShowAllDailyProjects] = useState(false);
+  const dailyDateRef = useRef(dailyDate);
+  dailyDateRef.current = dailyDate;
+  const projectsRequestRef = useRef(null);
+  const projectsRequestSequenceRef = useRef(0);
+  const lastProjectRequestKeyRef = useRef(null);
+  const dailyRequestRef = useRef(null);
+  const dailyRequestSequenceRef = useRef(0);
+  const sourcesRequestRef = useRef(null);
+  const scrapingRunsRequestRef = useRef(null);
+  const analyticsRequestRef = useRef(null);
+
+  useEffect(() => {
+    const workspace = mainWorkspaceRef.current;
+    if (!mobileNavOpen) {
+      if (workspace) workspace.inert = false;
+      const focusTarget = sidebarCloseFocusTargetRef.current;
+      sidebarCloseFocusTargetRef.current = null;
+      focusTarget?.focus();
+      return undefined;
+    }
+
+    if (workspace) workspace.inert = true;
+    firstSidebarItemRef.current?.focus();
+
+    const focusableItems = () => Array.from(sidebarRef.current?.querySelectorAll(
+      'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+    ) || []).filter((element) => {
+      const style = window.getComputedStyle(element);
+      return element.tabIndex >= 0 && style.display !== 'none' && style.visibility !== 'hidden';
+    });
+
+    const handleEscape = (event) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        sidebarCloseFocusTargetRef.current = mobileMenuButtonRef.current;
+        setMobileNavOpen(false);
+      } else if (event.key === 'Tab') {
+        const items = focusableItems();
+        if (!items.length) {
+          event.preventDefault();
+          firstSidebarItemRef.current?.focus();
+          return;
+        }
+        const first = items[0];
+        const last = items[items.length - 1];
+        if (!sidebarRef.current?.contains(document.activeElement)) {
+          event.preventDefault();
+          first.focus();
+        } else if (event.shiftKey && document.activeElement === first) {
+          event.preventDefault();
+          last.focus();
+        } else if (!event.shiftKey && document.activeElement === last) {
+          event.preventDefault();
+          first.focus();
+        }
+      }
+    };
+    const handleFocusIn = (event) => {
+      if (!sidebarRef.current?.contains(event.target)) {
+        (firstSidebarItemRef.current || focusableItems()[0])?.focus();
+      }
+    };
+    const handleViewportResize = () => {
+      if (window.innerWidth > 860) {
+        sidebarCloseFocusTargetRef.current = document.getElementById('active-page-heading');
+        setMobileNavOpen(false);
+      }
+    };
+    document.addEventListener('keydown', handleEscape);
+    document.addEventListener('focusin', handleFocusIn);
+    window.addEventListener('resize', handleViewportResize);
+    return () => {
+      document.removeEventListener('keydown', handleEscape);
+      document.removeEventListener('focusin', handleFocusIn);
+      window.removeEventListener('resize', handleViewportResize);
+      if (workspace) workspace.inert = false;
+    };
+  }, [mobileNavOpen]);
+
+  useEffect(() => {
+    if (!showNotifications) return undefined;
+    const handleEscape = (event) => {
+      if (event.key === 'Escape') {
+        setShowNotifications(false);
+        notificationButtonRef.current?.focus();
+      }
+    };
+    document.addEventListener('keydown', handleEscape);
+    return () => document.removeEventListener('keydown', handleEscape);
+  }, [showNotifications]);
 
   const isLoggedIn = Boolean(token && currentUser);
   const isAdmin = currentUser?.role === 'admin';
@@ -201,23 +358,58 @@ function App() {
     setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
   };
 
-  // Helper for auth headers
-  const getAuthHeaders = useCallback((extraHeaders = {}) => {
-    const headers = { ...extraHeaders };
-    if (token) {
-      headers['Authorization'] = `Bearer ${token}`;
+  const clearSession = useCallback((authMessage = '') => {
+    setToken('');
+    setCurrentUser(null);
+    localStorage.removeItem('scrapescout_token');
+    localStorage.removeItem('scrapescout_user');
+    setProjects([]);
+    setProjectsError('');
+    setAllProjects([]);
+    setAllProjectsStatus('not_loaded');
+    setAllProjectsError('');
+    setSelectedProject(null);
+    setSources([]);
+    setSourcesError('');
+    setSourcesLoading(false);
+    setScrapingRuns([]);
+    setRunsError('');
+    setRunsLoading(false);
+    setRunsOffset(0);
+    setHasMoreRuns(false);
+    setSchedules([]);
+    setSchedulesLoading(false);
+    setSchedulesUnavailable(false);
+    setScheduleError('');
+    setSchedulerStatus({ scheduler_enabled: false, running: false, default_timezone: 'Asia/Kolkata' });
+    setSchedulerStatusLoading(false);
+    setSchedulerStatusError('');
+    setAnalytics(null);
+    setAnalyticsError('');
+    setAnalyticsLoading(false);
+    setDailyData(null);
+    setNotifications([]);
+    setUnreadNotifsCount(0);
+    setNotifsError('');
+    setLastFetchResult(null);
+    setFetchError('');
+    setError('');
+    setSuccessMessage('');
+    if (authMessage) {
+      setAuthError(authMessage);
     }
-    return headers;
-  }, [token]);
+  }, []);
 
-  const getErrorMessage = async (response) => {
-    try {
-      const data = await response.json();
-      return data.detail || data.message || `Request failed (${response.status})`;
-    } catch {
-      return `Request failed (${response.status})`;
-    }
-  };
+  const api = useMemo(
+    () =>
+      createApiClient({
+        getToken: () => token,
+        onUnauthorized: () => {
+          clearSession('Your session has expired. Please sign in again.');
+        },
+      }),
+    [token, clearSession]
+  );
 
   const formatField = (value) => {
     if (value === null || value === undefined || value === '') {
@@ -275,174 +467,249 @@ function App() {
   ]);
 
   // Fetch projects from backend
-  const fetchProjects = useCallback(async (currentOffset = 0, append = false) => {
+  const fetchProjects = useCallback((currentOffset = 0, append = false) => {
+    const query = buildProjectQueryParams(currentOffset, false).toString();
+    const requestKey = `${query}|append:${append}`;
+    if (projectsRequestRef.current?.key === requestKey) {
+      return projectsRequestRef.current.promise;
+    }
+    const requestSequence = ++projectsRequestSequenceRef.current;
+    lastProjectRequestKeyRef.current = requestKey;
     setLoading(true);
+    setProjectsError('');
     setError('');
 
-    try {
-      const query = buildProjectQueryParams(currentOffset, false).toString();
-      const response = await fetch(`${API_BASE_URL}/projects/search?${query}`, {
-        headers: getAuthHeaders(),
-      });
+    const request = (async () => {
+      try {
+        const data = await api.get(`/projects/search?${query}`);
+        if (!Array.isArray(data)) {
+          throw new Error('Unexpected response from /projects/search: expected an array.');
+        }
+        const rows = data;
 
-      if (!response.ok) {
-        throw new Error(await getErrorMessage(response));
+        if (requestSequence === projectsRequestSequenceRef.current) {
+          setProjects((previous) => (append ? [...previous, ...rows] : rows));
+          setOffset(currentOffset);
+          setHasMore(rows.length === PAGE_SIZE);
+        }
+      } catch (err) {
+        console.error('Error fetching projects:', err);
+        const message = err.message || 'Unable to load projects.';
+        if (requestSequence === projectsRequestSequenceRef.current) setProjectsError(message);
+      } finally {
+        if (projectsRequestRef.current?.promise === request) {
+          projectsRequestRef.current = null;
+          setLoading(false);
+        }
       }
-
-      const data = await response.json();
-      const rows = Array.isArray(data) ? data : [];
-
-      setProjects((previous) => (append ? [...previous, ...rows] : rows));
-      setOffset(currentOffset);
-      setHasMore(rows.length === PAGE_SIZE);
-    } catch (err) {
-      console.error('Error fetching projects:', err);
-      setError(err.message || 'Unable to load projects.');
-      if (!append) setProjects([]);
-    } finally {
-      setLoading(false);
-    }
-  }, [buildProjectQueryParams, getAuthHeaders]);
+    })();
+    projectsRequestRef.current = { key: requestKey, promise: request };
+    return request;
+  }, [buildProjectQueryParams, api]);
 
   // Fetch all projects for metadata options
   const fetchAllProjects = useCallback(async () => {
+    setAllProjectsStatus('loading');
+    setAllProjectsError('');
     try {
-      const response = await fetch(`${API_BASE_URL}/projects`, {
-        headers: getAuthHeaders(),
-      });
-      if (response.ok) {
-        const data = await response.json();
-        setAllProjects(Array.isArray(data) ? data : []);
+      const data = await api.get('/projects');
+      if (!Array.isArray(data)) {
+        throw new Error('Unexpected response from /projects: expected an array.');
       }
+      setAllProjects(data);
+      setAllProjectsStatus('success');
     } catch (err) {
       console.error('Error fetching all projects:', err);
+      setAllProjectsError(err.message || 'Unable to load project distribution data.');
+      setAllProjectsStatus('error');
+      if (err?.isPermissionError) {
+        setError(err.message);
+      }
     }
-  }, [getAuthHeaders]);
+  }, [api]);
 
   // Fetch active sources list
-  const fetchSources = useCallback(async () => {
-    try {
-      const response = await fetch(`${API_BASE_URL}/sources?is_active=true`, {
-        headers: getAuthHeaders(),
-      });
-      if (response.ok) {
-        const data = await response.json();
-        const activeOnly = (Array.isArray(data) ? data : []).filter(
+  const fetchSources = useCallback(() => {
+    if (sourcesRequestRef.current) return sourcesRequestRef.current;
+    setSourcesLoading(true);
+    setSourcesError('');
+    const request = (async () => {
+      try {
+        const data = await api.get('/sources?is_active=true');
+        const activeOnly = expectArrayResponse(data, '/sources?is_active=true').filter(
           (src) => src && src.is_active !== false
         );
         setSources(activeOnly);
+      } catch (err) {
+        console.error('Error fetching sources:', err);
+        setSourcesError(err.message || 'Unable to load active sources.');
+      } finally {
+        setSourcesLoading(false);
+        sourcesRequestRef.current = null;
       }
-    } catch (err) {
-      console.error('Error fetching sources:', err);
-    }
-  }, [getAuthHeaders]);
+    })();
+    sourcesRequestRef.current = request;
+    return request;
+  }, [api]);
 
   // Fetch scraping run history
-  const fetchScrapingRuns = useCallback(async () => {
+  const fetchScrapingRuns = useCallback((currentOffset = 0, append = false) => {
+    if (scrapingRunsRequestRef.current) return scrapingRunsRequestRef.current;
     setRunsLoading(true);
-    try {
-      const response = await fetch(`${API_BASE_URL}/scraping-runs?limit=50`, {
-        headers: getAuthHeaders(),
-      });
-      if (response.ok) {
-        const data = await response.json();
-        setScrapingRuns(Array.isArray(data) ? data : []);
+    setRunsError('');
+    const request = (async () => {
+      try {
+        const params = new URLSearchParams({
+          limit: String(SCRAPING_RUNS_PAGE_SIZE),
+          offset: String(currentOffset),
+        });
+        const data = expectArrayResponse(
+          await api.get(`/scraping-runs?${params.toString()}`),
+          '/scraping-runs',
+        );
+        setScrapingRuns((previous) => (append ? [...previous, ...data] : data));
+        setRunsOffset(currentOffset);
+        setHasMoreRuns(data.length === SCRAPING_RUNS_PAGE_SIZE);
+      } catch (err) {
+        console.error('Error fetching scraping runs:', err);
+        setRunsError(err.message || 'Unable to load scraping run history.');
+      } finally {
+        setRunsLoading(false);
+        scrapingRunsRequestRef.current = null;
       }
-    } catch (err) {
-      console.error('Error fetching scraping runs:', err);
-    } finally {
-      setRunsLoading(false);
+    })();
+    scrapingRunsRequestRef.current = request;
+    return request;
+  }, [api]);
+
+  const loadMoreScrapingRuns = () => {
+    if (!runsLoading && hasMoreRuns) {
+      fetchScrapingRuns(runsOffset + SCRAPING_RUNS_PAGE_SIZE, true);
     }
-  }, [getAuthHeaders]);
+  };
 
   // Fetch recurring schedules and scheduler status
   const fetchSchedules = useCallback(async () => {
     setSchedulesLoading(true);
+    setSchedulerStatusLoading(true);
     setScheduleError('');
+    setSchedulerStatusError('');
     try {
-      const [listRes, statusRes] = await Promise.all([
-        fetch(`${API_BASE_URL}/schedules`, { headers: getAuthHeaders() }),
-        fetch(`${API_BASE_URL}/schedules/status`, { headers: getAuthHeaders() }),
+      const [listResult, statusResult] = await Promise.allSettled([
+        api.get('/schedules'),
+        api.get('/schedules/status'),
       ]);
-      if (listRes.ok) {
-        const data = await listRes.json();
-        setSchedules(Array.isArray(data) ? data : []);
-      } else if (listRes.status === 503) {
-        setScheduleError(await getErrorMessage(listRes));
+      if (listResult.status === 'fulfilled') {
+        try {
+          const data = expectArrayResponse(listResult.value, '/schedules');
+          setSchedules(data);
+          setSchedulesUnavailable(false);
+        } catch (err) {
+          setScheduleError(err.message);
+        }
+      } else {
+        const listError = listResult.reason;
+        setScheduleError(listError?.message || 'Unable to load saved schedules.');
+        if (listError?.status === 503) {
+          setSchedulesUnavailable(true);
+        }
       }
-      if (statusRes.ok) {
-        setSchedulerStatus(await statusRes.json());
+      if (statusResult.status === 'fulfilled') {
+        try {
+          setSchedulerStatus(expectSchedulerStatus(statusResult.value));
+        } catch (err) {
+          setSchedulerStatusError(err.message);
+        }
+      } else if (statusResult.status === 'rejected') {
+        setSchedulerStatusError(statusResult.reason?.message || 'Unable to load scheduler status.');
       }
     } catch (err) {
       console.error('Error fetching schedules:', err);
+      setScheduleError(err.message || 'Unable to load saved schedules.');
     } finally {
       setSchedulesLoading(false);
+      setSchedulerStatusLoading(false);
     }
-  }, [getAuthHeaders]);
+  }, [api]);
 
   // Fetch dashboard analytics
-  const fetchAnalytics = useCallback(async () => {
+  const fetchAnalytics = useCallback(() => {
+    if (analyticsRequestRef.current) return analyticsRequestRef.current;
     setAnalyticsLoading(true);
-    try {
-      const response = await fetch(`${API_BASE_URL}/analytics/dashboard`, {
-        headers: getAuthHeaders(),
-      });
-      if (response.ok) {
-        setAnalytics(await response.json());
+    setAnalyticsError('');
+    const request = (async () => {
+      try {
+        const data = expectDashboardAnalytics(await api.get('/analytics/dashboard'));
+        setAnalytics(data);
+      } catch (err) {
+        console.error('Error fetching dashboard analytics:', err);
+        setAnalyticsError(err.message || 'Unable to load dashboard analytics.');
+      } finally {
+        setAnalyticsLoading(false);
+        analyticsRequestRef.current = null;
       }
-    } catch (err) {
-      console.error('Error fetching dashboard analytics:', err);
-    } finally {
-      setAnalyticsLoading(false);
-    }
-  }, [getAuthHeaders]);
+    })();
+    analyticsRequestRef.current = request;
+    return request;
+  }, [api]);
 
   // Fetch daily opportunities
-  const fetchDailyOpportunities = useCallback(async (dateValue = dailyDate) => {
-    if (!dateValue) return;
+  const fetchDailyOpportunities = useCallback((dateValue = dailyDateRef.current) => {
+    if (!dateValue) return Promise.resolve();
+    if (dailyRequestRef.current?.key === dateValue) {
+      return dailyRequestRef.current.promise;
+    }
+
+    const requestSequence = ++dailyRequestSequenceRef.current;
     setDailyLoading(true);
     setDailyError('');
 
-    try {
-      const params = new URLSearchParams({ date: dateValue });
-      const response = await fetch(
-        `${API_BASE_URL}/analytics/daily-opportunities?${params.toString()}`,
-        { headers: getAuthHeaders() }
-      );
-
-      if (!response.ok) {
-        throw new Error(await getErrorMessage(response));
+    const request = (async () => {
+      try {
+        const params = new URLSearchParams({ date: dateValue });
+        const data = expectDailyOpportunitiesResponse(
+          await api.get(`/analytics/daily-opportunities?${params.toString()}`),
+        );
+        if (requestSequence === dailyRequestSequenceRef.current) {
+          setDailyData(data);
+          setShowAllDailyProjects(false);
+        }
+      } catch (err) {
+        console.error('Error fetching daily opportunities:', err);
+        if (requestSequence === dailyRequestSequenceRef.current) {
+          setDailyError(err.message || 'Unable to load daily opportunities.');
+        }
+      } finally {
+        if (dailyRequestRef.current?.sequence === requestSequence) {
+          dailyRequestRef.current = null;
+          setDailyLoading(false);
+        }
       }
+    })();
 
-      setDailyData(await response.json());
-    } catch (err) {
-      console.error('Error fetching daily opportunities:', err);
-      setDailyError(err.message || 'Unable to load daily opportunities.');
-      setDailyData(null);
-    } finally {
-      setDailyLoading(false);
-    }
-  }, [dailyDate, getAuthHeaders]);
+    dailyRequestRef.current = { key: dateValue, sequence: requestSequence, promise: request };
+    return request;
+  }, [api]);
 
   // Fetch notifications
   const fetchNotifications = useCallback(async () => {
     if (!token) return;
     setNotifsLoading(true);
+    setNotifsError('');
     try {
-      const response = await fetch(`${API_BASE_URL}/notifications`, {
-        headers: getAuthHeaders(),
-      });
-      if (response.ok) {
-        const data = await response.json();
-        setNotifications(data.notifications || []);
-        setUnreadNotifsCount(data.unread_count || 0);
-      }
+      const data = expectNotificationList(await api.get('/notifications'));
+      setNotifications(data.notifications);
+      setUnreadNotifsCount(data.unread_count);
     } catch (err) {
       console.error('Error fetching notifications:', err);
+      setNotifsError(err.message || 'Unable to load notifications.');
+      if (err?.isPermissionError) {
+        setError(err.message);
+      }
     } finally {
       setNotifsLoading(false);
     }
-  }, [token, getAuthHeaders]);
+  }, [token, api]);
 
   // Refresh entire workspace
   const refreshDashboard = useCallback(async () => {
@@ -453,7 +720,7 @@ function App() {
       fetchScrapingRuns(),
       fetchSchedules(),
       fetchAnalytics(),
-      fetchDailyOpportunities(dailyDate),
+      fetchDailyOpportunities(),
       fetchNotifications(),
     ]);
   }, [
@@ -465,31 +732,26 @@ function App() {
     fetchAnalytics,
     fetchDailyOpportunities,
     fetchNotifications,
-    dailyDate,
   ]);
 
   // Initial authentication verification if token exists
   useEffect(() => {
     if (token) {
-      fetch(`${API_BASE_URL}/auth/me`, {
-        headers: { Authorization: `Bearer ${token}` },
-      })
-        .then((res) => {
-          if (res.ok) return res.json();
-          throw new Error('Session expired');
-        })
+      api
+        .get('/auth/me')
         .then((userData) => {
-          setCurrentUser(userData);
-          localStorage.setItem('scrapescout_user', JSON.stringify(userData));
+          if (userData) {
+            setCurrentUser(userData);
+            localStorage.setItem('scrapescout_user', JSON.stringify(userData));
+          }
         })
-        .catch(() => {
-          setToken('');
-          setCurrentUser(null);
-          localStorage.removeItem('scrapescout_token');
-          localStorage.removeItem('scrapescout_user');
+        .catch((err) => {
+          clearSession(
+            err?.isAuthError ? 'Your session has expired. Please sign in again.' : ''
+          );
         });
     }
-  }, [token]);
+  }, [token, api, clearSession]);
 
   // Trigger dashboard refresh on login
   useEffect(() => {
@@ -511,6 +773,8 @@ function App() {
   // Debounced search & filter re-fetch
   useEffect(() => {
     if (!isLoggedIn) return undefined;
+    const requestKey = `${buildProjectQueryParams(0, false).toString()}|append:false`;
+    if (lastProjectRequestKeyRef.current === requestKey) return undefined;
     const timeoutId = window.setTimeout(() => {
       fetchProjects(0, false);
     }, 300);
@@ -525,6 +789,7 @@ function App() {
     selectedSourceId,
     postedFrom,
     postedTo,
+    buildProjectQueryParams,
     fetchProjects,
   ]);
 
@@ -540,17 +805,10 @@ function App() {
       : { email: authEmail.trim(), password: authPassword, full_name: authFullName.trim() || undefined };
 
     try {
-      const response = await fetch(`${API_BASE_URL}${endpoint}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
+      const data = await api.post(endpoint, body, {
+        token: '',
+        skipAuthErrorHandler: true,
       });
-
-      if (!response.ok) {
-        throw new Error(await getErrorMessage(response));
-      }
-
-      const data = await response.json();
       setToken(data.access_token);
       setCurrentUser(data.user);
       localStorage.setItem('scrapescout_token', data.access_token);
@@ -570,35 +828,25 @@ function App() {
   const handleLogout = async () => {
     try {
       if (token) {
-        await fetch(`${API_BASE_URL}/auth/logout`, {
-          method: 'POST',
-          headers: getAuthHeaders(),
-        });
+        await api.post('/auth/logout', undefined, { skipAuthErrorHandler: true });
       }
     } catch (err) {
       console.error('Logout error:', err);
     } finally {
-      setToken('');
-      setCurrentUser(null);
-      localStorage.removeItem('scrapescout_token');
-      localStorage.removeItem('scrapescout_user');
-      setProjects([]);
-      setAllProjects([]);
-      setSources([]);
-      setScrapingRuns([]);
-      setAnalytics(null);
-      setDailyData(null);
-      setNotifications([]);
-      setLastFetchResult(null);
-      setFetchError('');
-      setError('');
-      setSuccessMessage('');
+      clearSession();
     }
   };
 
   // Handle Manual Truelancer Fetch
-  const handleManualTruelancerFetch = async () => {
+  const handleManualTruelancerFetch = async (requestOptions = {}) => {
     if (fetchingTruelancer) return;
+
+    const payload =
+      requestOptions &&
+      typeof requestOptions === 'object' &&
+      !('nativeEvent' in requestOptions)
+        ? requestOptions
+        : {};
 
     setFetchingTruelancer(true);
     setFetchError('');
@@ -606,17 +854,7 @@ function App() {
     setSuccessMessage('');
 
     try {
-      const response = await fetch(`${API_BASE_URL}/scrape/truelancer/manual`, {
-        method: 'POST',
-        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({}),
-      });
-
-      if (!response.ok) {
-        throw new Error(await getErrorMessage(response));
-      }
-
-      const result = await response.json();
+      const result = await api.post('/scrape/truelancer/manual', payload);
       setLastFetchResult(result);
       setSuccessMessage(
         `Truelancer fetch finished (${result.status}): ${result.records_found} found, ${result.inserted} inserted.`
@@ -633,34 +871,30 @@ function App() {
   // Handle Notifications (Mark as Read)
   const handleMarkNotifAsRead = async (notifId) => {
     try {
-      const response = await fetch(`${API_BASE_URL}/notifications/${notifId}/read`, {
-        method: 'PATCH',
-        headers: getAuthHeaders(),
-      });
-      if (response.ok) {
-        setNotifications((prev) =>
-          prev.map((n) => (n.id === notifId ? { ...n, is_read: true } : n))
-        );
-        setUnreadNotifsCount((count) => Math.max(0, count - 1));
-      }
+      await api.patch(`/notifications/${notifId}/read`);
+      setNotifications((prev) =>
+        prev.map((n) => (n.id === notifId ? { ...n, is_read: true } : n))
+      );
+      setUnreadNotifsCount((count) => Math.max(0, count - 1));
     } catch (err) {
       console.error('Error marking notification as read:', err);
+      if (err?.isPermissionError) {
+        setError(err.message);
+      }
     }
   };
 
   // Handle Notifications (Mark All as Read)
   const handleMarkAllNotifsRead = async () => {
     try {
-      const response = await fetch(`${API_BASE_URL}/notifications/read-all`, {
-        method: 'POST',
-        headers: getAuthHeaders(),
-      });
-      if (response.ok) {
-        setNotifications((prev) => prev.map((n) => ({ ...n, is_read: true })));
-        setUnreadNotifsCount(0);
-      }
+      await api.post('/notifications/read-all');
+      setNotifications((prev) => prev.map((n) => ({ ...n, is_read: true })));
+      setUnreadNotifsCount(0);
     } catch (err) {
       console.error('Error marking all notifications as read:', err);
+      if (err?.isPermissionError) {
+        setError(err.message);
+      }
     }
   };
 
@@ -673,16 +907,8 @@ function App() {
       const params = buildProjectQueryParams(0, true);
       params.set('format', format);
 
-      const response = await fetch(`${API_BASE_URL}/projects/export?${params.toString()}`, {
-        headers: getAuthHeaders(),
-      });
-
-      if (!response.ok) {
-        throw new Error(await getErrorMessage(response));
-      }
-
-      const blob = await response.blob();
-      if (blob.size === 0) {
+      const blob = await api.getBlob(`/projects/export?${params.toString()}`);
+      if (!blob || blob.size === 0) {
         alert('There are no projects matching the active filters to export.');
         return;
       }
@@ -713,19 +939,11 @@ function App() {
     setError('');
 
     try {
-      const response = await fetch(`${API_BASE_URL}/projects`, {
-        method: 'POST',
-        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({
-          title: newTitle.trim(),
-          original_url: newUrl.trim(),
-          description: newDescription.trim(),
-        }),
+      await api.post('/projects', {
+        title: newTitle.trim(),
+        original_url: newUrl.trim(),
+        description: newDescription.trim(),
       });
-
-      if (!response.ok) {
-        throw new Error(await getErrorMessage(response));
-      }
 
       setNewTitle('');
       setNewUrl('');
@@ -749,15 +967,7 @@ function App() {
     if (!window.confirm('Delete this project opportunity permanently?')) return;
 
     try {
-      const response = await fetch(`${API_BASE_URL}/projects/${id}`, {
-        method: 'DELETE',
-        headers: getAuthHeaders(),
-      });
-
-      if (!response.ok) {
-        throw new Error(await getErrorMessage(response));
-      }
-
+      await api.del(`/projects/${id}`);
       setSuccessMessage('Project opportunity deleted.');
       await refreshDashboard();
     } catch (err) {
@@ -786,6 +996,14 @@ function App() {
   };
 
   // Schedule Management Handlers
+  const reportScheduleMutationError = (err, fallbackMessage) => {
+    setScheduleError(err?.message || fallbackMessage);
+    if (err?.status === 503) {
+      setSchedulesUnavailable(true);
+      setSchedules([]);
+    }
+  };
+
   const resetScheduleForm = () => {
     setEditingScheduleId(null);
     setSchedName('Truelancer Recurring Sync');
@@ -835,6 +1053,15 @@ function App() {
 
   const handleSaveSchedule = async (event) => {
     event.preventDefault();
+    if (schedulesUnavailable) return;
+    if (!schedName.trim()) {
+      setScheduleError('Enter a name for this schedule.');
+      return;
+    }
+    if (schedFrequency === 'weekly' && schedWeekdays.length === 0) {
+      setScheduleError('Select at least one weekday for a weekly schedule.');
+      return;
+    }
     setSavingSchedule(true);
     setScheduleError('');
 
@@ -860,62 +1087,43 @@ function App() {
     };
 
     try {
-      const url = editingScheduleId
-        ? `${API_BASE_URL}/schedules/${editingScheduleId}`
-        : `${API_BASE_URL}/schedules`;
-      const method = editingScheduleId ? 'PATCH' : 'POST';
-
-      const response = await fetch(url, {
-        method,
-        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify(payload),
-      });
-
-      if (!response.ok) {
-        throw new Error(await getErrorMessage(response));
+      if (editingScheduleId) {
+        await api.patch(`/schedules/${editingScheduleId}`, payload);
+      } else {
+        await api.post('/schedules', payload);
       }
 
       setSuccessMessage(editingScheduleId ? 'Schedule updated.' : 'Schedule created.');
       resetScheduleForm();
       await Promise.allSettled([fetchSchedules(), fetchAnalytics()]);
     } catch (err) {
-      setScheduleError(err.message || 'Unable to save schedule.');
+      reportScheduleMutationError(err, 'Unable to save schedule.');
     } finally {
       setSavingSchedule(false);
     }
   };
 
   const handleToggleSchedule = async (sched) => {
+    if (schedulesUnavailable) return;
     const action = sched.is_enabled ? 'pause' : 'resume';
     try {
-      const response = await fetch(`${API_BASE_URL}/schedules/${sched.id}/${action}`, {
-        method: 'POST',
-        headers: getAuthHeaders(),
-      });
-      if (!response.ok) {
-        throw new Error(await getErrorMessage(response));
-      }
+      await api.post(`/schedules/${sched.id}/${action}`);
       setSuccessMessage(`Schedule ${sched.is_enabled ? 'paused' : 'resumed'}.`);
       await Promise.allSettled([fetchSchedules(), fetchAnalytics()]);
     } catch (err) {
-      setScheduleError(err.message || 'Unable to update schedule status.');
+      reportScheduleMutationError(err, 'Unable to update schedule status.');
     }
   };
 
   const handleDeleteSchedule = async (schedId) => {
+    if (schedulesUnavailable) return;
     if (!window.confirm('Delete this recurring schedule?')) return;
     try {
-      const response = await fetch(`${API_BASE_URL}/schedules/${schedId}`, {
-        method: 'DELETE',
-        headers: getAuthHeaders(),
-      });
-      if (!response.ok) {
-        throw new Error(await getErrorMessage(response));
-      }
+      await api.del(`/schedules/${schedId}`);
       setSuccessMessage('Schedule deleted.');
       await Promise.allSettled([fetchSchedules(), fetchAnalytics()]);
     } catch (err) {
-      setScheduleError(err.message || 'Unable to delete schedule.');
+      reportScheduleMutationError(err, 'Unable to delete schedule.');
     }
   };
 
@@ -977,7 +1185,7 @@ function App() {
     { label: 'Duplicates Skipped', value: analytics?.duplicates_skipped ?? duplicateProjectsCount },
     { label: 'Active Sources', value: analytics?.active_sources_count ?? sources.length },
     { label: 'Web Projects', value: typeCounts.Web ?? 0 },
-    { label: 'App Projects', value: typeCounts.App ?? 0 },
+    { label: 'App Projects', value: typeCounts.Mobile ?? typeCounts.App ?? 0 },
     { label: 'Web & App Projects', value: typeCounts.Both ?? 0 },
   ];
 
@@ -1009,16 +1217,25 @@ function App() {
       </div>
 
       <div className="card-footer">
-        {project.original_url && (
-          <a
-            href={project.original_url}
-            target="_blank"
-            rel="noreferrer"
-            className="link-btn"
+        <div className="schedule-card-actions">
+          <button
+            type="button"
+            className="secondary-btn"
+            onClick={() => setSelectedProject(project)}
           >
-            View Source ↗
-          </a>
-        )}
+            Details
+          </button>
+          {project.original_url && (
+            <a
+              href={project.original_url}
+              target="_blank"
+              rel="noreferrer"
+              className="link-btn"
+            >
+              View Source ↗
+            </a>
+          )}
+        </div>
 
         {isAdmin ? (
           <button
@@ -1061,12 +1278,12 @@ function App() {
         </div>
       </div>
 
-      {fetchError && (
-        <div className="error-banner" role="alert">
-          <span>{fetchError}</span>
-          <button type="button" onClick={() => setFetchError('')} aria-label="Dismiss fetch error">×</button>
-        </div>
-      )}
+      <StatusBanner
+        type="error"
+        message={fetchError}
+        onDismiss={() => setFetchError('')}
+        dismissLabel="Dismiss fetch error"
+      />
 
       {lastFetchResult && (
         <div className="fetch-summary-grid" aria-label="Manual fetch summary">
@@ -1129,10 +1346,11 @@ function App() {
             Sign in to discover and manage freelance project opportunities
           </p>
 
-          <div className="auth-tabs" role="tablist">
+          <div className="auth-tabs" role="group" aria-label="Choose sign-in or registration">
             <button
               type="button"
               className={`auth-tab ${authMode === 'login' ? 'active' : ''}`}
+              aria-pressed={authMode === 'login'}
               onClick={() => { setAuthMode('login'); setAuthError(''); }}
             >
               Sign In
@@ -1140,6 +1358,7 @@ function App() {
             <button
               type="button"
               className={`auth-tab ${authMode === 'register' ? 'active' : ''}`}
+              aria-pressed={authMode === 'register'}
               onClick={() => { setAuthMode('register'); setAuthError(''); }}
             >
               Register
@@ -1151,9 +1370,12 @@ function App() {
           <form onSubmit={handleAuthSubmit}>
             {authMode === 'register' && (
               <div className="form-group">
+                <label htmlFor="authFullName">Full name</label>
                 <input
+                  id="authFullName"
                   type="text"
                   placeholder="Full Name"
+                  autoComplete="name"
                   value={authFullName}
                   onChange={(e) => setAuthFullName(e.target.value)}
                 />
@@ -1161,9 +1383,12 @@ function App() {
             )}
 
             <div className="form-group">
+              <label htmlFor="authEmail">Email address</label>
               <input
+                id="authEmail"
                 type="email"
                 placeholder="Email address"
+                autoComplete="email"
                 value={authEmail}
                 onChange={(e) => setAuthEmail(e.target.value)}
                 required
@@ -1171,9 +1396,12 @@ function App() {
             </div>
 
             <div className="form-group">
+              <label htmlFor="authPassword">Password</label>
               <input
+                id="authPassword"
                 type="password"
                 placeholder="Password (minimum 6 characters)"
+                autoComplete={authMode === 'login' ? 'current-password' : 'new-password'}
                 value={authPassword}
                 onChange={(e) => setAuthPassword(e.target.value)}
                 required
@@ -1187,7 +1415,7 @@ function App() {
           </form>
 
           <p className="login-note">
-            Default credentials: <code>admin@scrapescout.com</code> (Admin) or <code>viewer@scrapescout.com</code> (Viewer).
+            Accounts are not provided with a default password. Sign in using credentials registered for this workspace; ask an administrator to provision an account if needed.
           </p>
         </div>
       </div>
@@ -1199,7 +1427,18 @@ function App() {
   return (
     <div className="app-shell" data-theme={theme}>
       {/* Sidebar Navigation */}
-      <aside className={`sidebar ${mobileNavOpen ? 'open' : ''}`} aria-label="Main navigation">
+      {mobileNavOpen && (
+        <button
+          type="button"
+          className="mobile-nav-backdrop"
+          aria-label="Close navigation menu"
+          onClick={() => {
+            sidebarCloseFocusTargetRef.current = mobileMenuButtonRef.current;
+            setMobileNavOpen(false);
+          }}
+        />
+      )}
+      <aside id="app-sidebar" ref={sidebarRef} className={`sidebar ${mobileNavOpen ? 'open' : ''}`} aria-label="Main navigation">
         <div className="sidebar-brand">
           <div className="brand-icon">SS</div>
           <div>
@@ -1209,13 +1448,16 @@ function App() {
         </div>
 
         <nav className="sidebar-nav">
-          {NAV_ITEMS.map((item) => (
+          {NAV_ITEMS.map((item, index) => (
             <button
               key={item.id}
+              ref={index === 0 ? firstSidebarItemRef : undefined}
               type="button"
               className={`nav-item ${activePage === item.id ? 'active' : ''}`}
+              aria-current={activePage === item.id ? 'page' : undefined}
               onClick={() => {
                 setActivePage(item.id);
+                sidebarCloseFocusTargetRef.current = document.getElementById('active-page-heading');
                 setMobileNavOpen(false);
               }}
             >
@@ -1237,20 +1479,23 @@ function App() {
       </aside>
 
       {/* Main Workspace */}
-      <div className="main-workspace">
+      <div className="main-workspace" ref={mainWorkspaceRef}>
         {/* Top Bar */}
         <header className="topbar">
           <div className="topbar-left">
             <button
               type="button"
               className="mobile-menu-btn"
+              ref={mobileMenuButtonRef}
               onClick={() => setMobileNavOpen((open) => !open)}
               aria-label="Toggle navigation menu"
+              aria-controls="app-sidebar"
+              aria-expanded={mobileNavOpen}
             >
               ☰
             </button>
             <div className="page-title-block">
-              <h1>{activeMeta.title}</h1>
+              <h1 id="active-page-heading" tabIndex="-1">{activeMeta.title}</h1>
               <p>{activeMeta.subtitle}</p>
             </div>
           </div>
@@ -1270,8 +1515,11 @@ function App() {
               <button
                 type="button"
                 className="notif-btn"
+                ref={notificationButtonRef}
                 onClick={() => setShowNotifications(!showNotifications)}
                 aria-label="View notifications"
+                aria-expanded={showNotifications}
+                aria-controls="notification-dropdown"
               >
                 🔔
                 {unreadNotifsCount > 0 && (
@@ -1280,24 +1528,49 @@ function App() {
               </button>
 
               {showNotifications && (
-                <div className="notif-dropdown">
+                <div className="notif-dropdown" id="notification-dropdown" role="region" aria-label="Recent notifications">
                   <div className="notif-header">
                     <h4>Notifications ({notifications.length})</h4>
-                    {unreadNotifsCount > 0 && (
+                    <div className="schedule-card-actions">
+                      {unreadNotifsCount > 0 && (
+                        <button
+                          type="button"
+                          className="mark-all-btn"
+                          onClick={handleMarkAllNotifsRead}
+                        >
+                          Mark all as read
+                        </button>
+                      )}
                       <button
                         type="button"
                         className="mark-all-btn"
-                        onClick={handleMarkAllNotifsRead}
+                        onClick={() => {
+                          setShowNotifications(false);
+                          setActivePage('notifications');
+                        }}
                       >
-                        Mark all as read
+                        Open Center
                       </button>
-                    )}
+                    </div>
                   </div>
 
-                  {notifsLoading ? (
+                  {notifsError && (
+                    <div role="alert" className="error-banner">
+                      <span>{notifsError} Previously loaded notifications are retained.</span>
+                      <button
+                        type="button"
+                        className="secondary-btn"
+                        onClick={fetchNotifications}
+                        disabled={notifsLoading}
+                      >
+                        {notifsLoading ? 'Retrying...' : 'Retry notifications'}
+                      </button>
+                    </div>
+                  )}
+                  {notifsLoading && notifications.length === 0 ? (
                     <p className="empty-state">Loading notifications...</p>
                   ) : notifications.length === 0 ? (
-                    <p className="empty-state">No notifications yet.</p>
+                    notifsError ? null : <p className="empty-state">No notifications yet.</p>
                   ) : (
                     <div className="notif-list">
                       {notifications.map((notif) => (
@@ -1352,19 +1625,12 @@ function App() {
 
         {/* Page Content */}
         <main className="page-content">
-          {error && (
-            <div className="error-banner" role="alert">
-              <span>{error}</span>
-              <button type="button" onClick={() => setError('')} aria-label="Dismiss error">×</button>
-            </div>
-          )}
-
-          {successMessage && (
-            <div className="success-banner" role="status">
-              <span>{successMessage}</span>
-              <button type="button" onClick={() => setSuccessMessage('')} aria-label="Dismiss message">×</button>
-            </div>
-          )}
+          <StatusBanner type="error" message={error} onDismiss={() => setError('')} />
+          <StatusBanner
+            type="success"
+            message={successMessage}
+            onDismiss={() => setSuccessMessage('')}
+          />
 
           {/* ==================== PAGE: DASHBOARD ==================== */}
           {activePage === 'dashboard' && (
@@ -1375,10 +1641,45 @@ function App() {
                 {stats.map((stat) => (
                   <div className="stat-card" key={stat.label}>
                     <p>{stat.label}</p>
-                    <h2>{analyticsLoading && stat.value === '—' ? '...' : stat.value}</h2>
+                    <h2>{analyticsLoading && stat.value === '—' ? '...' : analyticsError && !analytics ? 'Unavailable' : stat.value}</h2>
                   </div>
                 ))}
               </section>
+              {analyticsError && (
+                <div className="panel" aria-label="Dashboard analytics error">
+                  <StatusBanner type="error" message={analyticsError} />
+                  <button
+                    type="button"
+                    className="secondary-btn"
+                    onClick={fetchAnalytics}
+                    disabled={analyticsLoading}
+                  >
+                    {analyticsLoading ? 'Retrying...' : 'Retry analytics'}
+                  </button>
+                </div>
+              )}
+
+              <DashboardDistributions
+                projects={allProjects}
+                loading={allProjectsStatus === 'loading' && allProjects.length === 0}
+                error={allProjectsStatus === 'error' && allProjects.length === 0 ? allProjectsError : ''}
+              />
+              {allProjectsStatus === 'error' && allProjects.length > 0 && (
+                <StatusBanner
+                  type="error"
+                  message={`${allProjectsError} Showing previously loaded project data, which may be stale.`}
+                />
+              )}
+              {allProjectsStatus === 'error' && (
+                <button
+                  type="button"
+                  className="secondary-btn"
+                  onClick={fetchAllProjects}
+                  disabled={allProjectsStatus === 'loading'}
+                >
+                  Retry full project list
+                </button>
+              )}
 
               <div className="dashboard-two-col">
                 {/* Opportunities by Active Source */}
@@ -1403,9 +1704,11 @@ function App() {
                         </div>
                       ))}
                     </div>
+                  ) : analyticsError ? (
+                    <p className="error-text" role="alert">Source statistics are unavailable because dashboard analytics could not be loaded.</p>
                   ) : (
                     <p className="muted-text">
-                      {analyticsLoading ? 'Loading source statistics...' : 'No active source statistics available.'}
+                      {analyticsLoading ? 'Loading source statistics...' : 'No active source statistics are available.'}
                     </p>
                   )}
                 </section>
@@ -1423,7 +1726,14 @@ function App() {
                     </button>
                   </div>
 
-                  <div className="source-list">
+                  {analyticsError ? (
+                    <div>
+                      <p className="error-text" role="alert">Run statistics could not be refreshed. Retry dashboard analytics to update them.</p>
+                      <button type="button" className="secondary-btn" onClick={fetchAnalytics} disabled={analyticsLoading}>
+                        {analyticsLoading ? 'Retrying...' : 'Retry analytics'}
+                      </button>
+                    </div>
+                  ) : <div className="source-list">
                     <div className="source-item">
                       <span>Total Runs</span>
                       <strong>{runCounts.total ?? 0}</strong>
@@ -1440,7 +1750,7 @@ function App() {
                       <span>Running</span>
                       <span className="badge badge-info">{runCounts.running ?? 0}</span>
                     </div>
-                  </div>
+                  </div>}
                 </section>
               </div>
 
@@ -1449,8 +1759,8 @@ function App() {
                 <div className="panel-header">
                   <h3 className="panel-title">
                     Upcoming Scheduled Executions
-                    <span className={`badge ${analytics?.scheduler_enabled ? 'badge-success' : 'badge-neutral'}`}>
-                      {analytics?.scheduler_enabled ? 'Auto-Runner Active' : 'Auto-Runner Disabled'}
+                    <span className={`badge ${analyticsError && !analytics ? 'badge-warning' : analytics?.scheduler_enabled ? 'badge-success' : 'badge-neutral'}`}>
+                      {analyticsError && !analytics ? 'Status Unavailable' : analytics?.scheduler_enabled ? 'Auto-Runner Active' : 'Auto-Runner Disabled'}
                     </span>
                   </h3>
                   <button
@@ -1462,7 +1772,16 @@ function App() {
                   </button>
                 </div>
 
-                {upcomingSchedules.length === 0 ? (
+                {analyticsLoading && !analytics ? (
+                  <p className="empty-state" role="status">Loading upcoming schedules...</p>
+                ) : analyticsError ? (
+                  <div>
+                    <StatusBanner type="error" message="Upcoming schedules could not be refreshed from dashboard analytics." />
+                    <button type="button" className="secondary-btn" onClick={fetchAnalytics} disabled={analyticsLoading}>
+                      {analyticsLoading ? 'Retrying...' : 'Retry analytics'}
+                    </button>
+                  </div>
+                ) : upcomingSchedules.length === 0 ? (
                   <p className="empty-state">
                     No active recurring schedules configured. Create one in the Scheduler tab.
                   </p>
@@ -1516,12 +1835,20 @@ function App() {
                   </div>
                 </div>
 
-                {dailyLoading ? (
+                {dailyLoading && !dailyData ? (
                   <p className="empty-state">Loading daily opportunities...</p>
-                ) : dailyError ? (
-                  <p className="error-text">{dailyError}</p>
                 ) : dailyData ? (
                   <>
+                    {dailyLoading && (
+                      <p className="muted-text" role="status">
+                        Refreshing daily opportunities; previously loaded results remain visible.
+                      </p>
+                    )}
+                    {dailyError && (
+                      <p className="error-text" role="alert">
+                        {dailyError} Previously loaded opportunities are retained and may be stale.
+                      </p>
+                    )}
                     <div className="daily-meta">
                       <strong>{dailyData.total_projects} opportunities</strong>
                       <span>{dailyData.is_historical ? 'Historical Results' : "Today's Discovered Leads"}</span>
@@ -1529,8 +1856,12 @@ function App() {
                     </div>
 
                     {dailyData.projects?.length ? (
-                      <div className="daily-project-list">
-                        {dailyData.projects.slice(0, 6).map((project) => (
+                      <>
+                        <div className="daily-project-list">
+                          {(showAllDailyProjects
+                            ? dailyData.projects
+                            : dailyData.projects.slice(0, 6)
+                          ).map((project) => (
                           <article className="daily-project" key={project.id}>
                             <div>
                               <h4>{formatField(project.title)}</h4>
@@ -1543,12 +1874,24 @@ function App() {
                               </a>
                             )}
                           </article>
-                        ))}
-                      </div>
+                          ))}
+                        </div>
+                        {dailyData.projects.length > 6 && (
+                          <button
+                            type="button"
+                            className="secondary-btn daily-view-toggle"
+                            onClick={() => setShowAllDailyProjects((visible) => !visible)}
+                          >
+                            {showAllDailyProjects ? 'Show fewer' : `View all ${dailyData.projects.length} opportunities`}
+                          </button>
+                        )}
+                      </>
                     ) : (
                       <p className="empty-state">No non-duplicate opportunities were recorded for this date.</p>
                     )}
                   </>
+                ) : dailyError ? (
+                  <p className="error-text" role="alert">{dailyError}</p>
                 ) : (
                   <p className="empty-state">Select a calendar date to view its compiled opportunities.</p>
                 )}
@@ -1572,12 +1915,22 @@ function App() {
 
                 {loading && projects.length === 0 ? (
                   <p className="empty-state">Loading discovered project opportunities...</p>
+                ) : projectsError && projects.length === 0 ? (
+                  <div>
+                    <StatusBanner type="error" message={projectsError} />
+                    <button type="button" className="secondary-btn" onClick={() => fetchProjects(0, false)} disabled={loading}>
+                      {loading ? 'Retrying...' : 'Retry projects'}
+                    </button>
+                  </div>
                 ) : projects.length === 0 ? (
                   <p className="empty-state">No project opportunities available yet.</p>
                 ) : (
-                  <div className="projects-grid">
-                    {projects.slice(0, 6).map(renderProjectCard)}
-                  </div>
+                  <>
+                    {projectsError && <StatusBanner type="error" message={projectsError} />}
+                    <div className="projects-grid">
+                      {projects.slice(0, 6).map(renderProjectCard)}
+                    </div>
+                  </>
                 )}
               </section>
             </>
@@ -1787,10 +2140,18 @@ function App() {
 
                 {loading && projects.length === 0 ? (
                   <p className="empty-state">Loading discovered project opportunities...</p>
+                ) : projectsError && projects.length === 0 ? (
+                  <div>
+                    <StatusBanner type="error" message={projectsError} />
+                    <button type="button" className="secondary-btn" onClick={() => fetchProjects(0, false)} disabled={loading}>
+                      {loading ? 'Retrying...' : 'Retry projects'}
+                    </button>
+                  </div>
                 ) : projects.length === 0 ? (
                   <p className="empty-state">No project opportunities match the active search and filter criteria.</p>
                 ) : (
                   <>
+                    {projectsError && <StatusBanner type="error" message={projectsError} />}
                     <div className="projects-grid">
                       {projects.map(renderProjectCard)}
                     </div>
@@ -1829,23 +2190,37 @@ function App() {
                   </button>
                 </div>
 
-                {sources.length === 0 ? (
-                  <p className="empty-state">No active sources are currently configured.</p>
+                {sourcesLoading && sources.length === 0 ? (
+                  <p className="empty-state" role="status">Loading active sources...</p>
                 ) : (
-                  <div className="sources-cards-grid">
-                    {sources.map((src) => (
-                      <div className="source-card" key={src.id}>
-                        <div className="panel-header" style={{ marginBottom: 0 }}>
-                          <strong>{src.name}</strong>
-                          <span className="badge badge-success">Connected · Active</span>
-                        </div>
-                        <p className="muted-text">{src.base_url}</p>
-                        <div className="project-meta-list">
-                          <p><strong>Scraping Type:</strong> {src.scraping_type || 'HTML / JSON'}</p>
-                          <p><strong>Interval:</strong> {src.frequency_minutes ? `${src.frequency_minutes} mins` : 'On-demand'}</p>
-                        </div>
+                  <div>
+                    {sourcesError && (
+                      <>
+                        <StatusBanner type="error" message={sourcesError} />
+                        <button type="button" className="secondary-btn" onClick={fetchSources} disabled={sourcesLoading}>
+                          {sourcesLoading ? 'Retrying...' : 'Retry sources'}
+                        </button>
+                      </>
+                    )}
+                    {!sourcesError && sources.length === 0 ? (
+                      <p className="empty-state">No active sources are currently configured.</p>
+                    ) : sources.length > 0 ? (
+                      <div className="sources-cards-grid" style={{ marginTop: sourcesError ? 16 : 0 }}>
+                        {sources.map((src) => (
+                          <div className="source-card" key={src.id}>
+                            <div className="panel-header" style={{ marginBottom: 0 }}>
+                              <strong>{src.name}</strong>
+                              <span className="badge badge-success">Connected · Active</span>
+                            </div>
+                            <p className="muted-text">{src.base_url}</p>
+                            <div className="project-meta-list">
+                              <p><strong>Scraping Type:</strong> {src.scraping_type || 'HTML / JSON'}</p>
+                              <p><strong>Interval:</strong> {src.frequency_minutes ? `${src.frequency_minutes} mins` : 'On-demand'}</p>
+                            </div>
+                          </div>
+                        ))}
                       </div>
-                    ))}
+                    ) : null}
                   </div>
                 )}
               </section>
@@ -1878,27 +2253,43 @@ function App() {
           {/* ==================== PAGE: SCHEDULER ==================== */}
           {activePage === 'scheduler' && (
             <>
-              <section className="panel">
+              <section className="panel scheduler-status-panel" aria-label="Scheduler status">
                 <div className="panel-header">
                   <h3 className="panel-title">
                     Background Scheduler Status
-                    <span className={`badge ${schedulerStatus.scheduler_enabled ? 'badge-success' : 'badge-warning'}`}>
-                      {schedulerStatus.scheduler_enabled ? 'Enabled (SCHEDULER_ENABLED=true)' : 'Disabled (SCHEDULER_ENABLED=false)'}
-                    </span>
                   </h3>
-                  <span className="muted-text">
-                    Default Timezone: {schedulerStatus.default_timezone || 'Asia/Kolkata'}
-                  </span>
+                  <div className="scheduler-status-badges">
+                    {schedulerStatusLoading ? (
+                      <span className="badge badge-info">Checking status...</span>
+                    ) : schedulerStatusError ? (
+                      <span className="badge badge-warning">Status unavailable</span>
+                    ) : (
+                      <>
+                        <span className={`badge ${schedulerStatus.scheduler_enabled ? 'badge-success' : 'badge-warning'}`}>
+                          {schedulerStatus.scheduler_enabled ? 'Automation enabled' : 'Automation disabled'}
+                        </span>
+                        <span className={`badge ${schedulerStatus.running ? 'badge-success' : 'badge-neutral'}`}>
+                          Worker {schedulerStatus.running ? 'running' : 'stopped'}
+                        </span>
+                      </>
+                    )}
+                  </div>
                 </div>
                 <p className="muted-text">
-                  Schedules saved here are stored persistently in Supabase and calculate real next-execution times.
-                  {!schedulerStatus.scheduler_enabled && ' Background execution remains paused until SCHEDULER_ENABLED=true is configured on the backend.'}
+                  Schedule timezone: <strong>{schedulerStatus.default_timezone || 'Asia/Kolkata'}</strong>. Saved schedules are persistent and their next run is calculated by the backend.
+                  {!schedulerStatusLoading && !schedulerStatusError && !schedulerStatus.scheduler_enabled && ' Background execution remains paused until SCHEDULER_ENABLED=true is configured on the backend.'}
                 </p>
+                {schedulerStatusError && <p className="error-text" role="alert">{schedulerStatusError}</p>}
+                {schedulesUnavailable && (
+                  <p className="scheduler-migration-note" role="status">
+                    Persistent schedule storage is unavailable. Schedule creation, editing, pausing, resuming, and deletion are disabled until the backend reports the schedule table is available.
+                  </p>
+                )}
               </section>
 
               {scheduleError && (
                 <div className="error-banner" role="alert">
-                  <span>{scheduleError}</span>
+                  <span>{scheduleError}{schedules.length ? ' Previously loaded schedules are retained and may be stale.' : ''}</span>
                   <button type="button" onClick={() => setScheduleError('')} aria-label="Dismiss schedule error">×</button>
                 </div>
               )}
@@ -1917,6 +2308,11 @@ function App() {
                   </div>
 
                   <form onSubmit={handleSaveSchedule}>
+                    {schedulesUnavailable && (
+                      <p className="muted-text scheduler-form-note">
+                        This form is read-only because persistent scheduling is not initialized on the backend.
+                      </p>
+                    )}
                     <div className="form-group">
                       <label htmlFor="schedName">Schedule Name *</label>
                       <input
@@ -1937,7 +2333,7 @@ function App() {
                         required
                       >
                         {sources.length === 0 ? (
-                          <option value="">No active sources available</option>
+                          <option value="">{sourcesError ? 'Sources could not be loaded' : 'No active sources available'}</option>
                         ) : (
                           sources.map((src) => (
                             <option key={src.id} value={src.id}>
@@ -1947,6 +2343,7 @@ function App() {
                         )}
                       </select>
                     </div>
+                    {sourcesError && <p className="error-text" role="alert">{sourcesError}</p>}
 
                     <div className="form-group">
                       <label htmlFor="schedFrequency">Frequency *</label>
@@ -1960,6 +2357,20 @@ function App() {
                         <option value="monthly">Monthly</option>
                         <option value="custom">Custom</option>
                       </select>
+                    </div>
+
+                    <div className="form-group">
+                      <label htmlFor="schedStartDate">Start Date</label>
+                      <input
+                        id="schedStartDate"
+                        type="date"
+                        value=""
+                        disabled
+                        aria-describedby="schedStartDateHelp"
+                      />
+                      <small id="schedStartDateHelp" className="scheduler-field-note">
+                        Start dates are not supported by the current schedule API; the backend calculates the next matching run.
+                      </small>
                     </div>
 
                     {schedFrequency !== 'custom' && (
@@ -2051,13 +2462,14 @@ function App() {
                     )}
 
                     <div className="form-group">
-                      <label htmlFor="schedTimezone">Timezone</label>
+                      <label htmlFor="schedTimezone">Timezone (default Asia/Kolkata)</label>
                       <input
                         id="schedTimezone"
                         type="text"
                         value={schedTimezone}
                         onChange={(e) => setSchedTimezone(e.target.value)}
                       />
+                      <small className="scheduler-field-note">Schedule times are interpreted in this timezone.</small>
                     </div>
 
                     <div className="form-group">
@@ -2086,7 +2498,7 @@ function App() {
                     <button
                       type="submit"
                       className="submit-btn"
-                      disabled={savingSchedule || !schedSourceId}
+                      disabled={savingSchedule || !schedSourceId || schedulesUnavailable}
                     >
                       {savingSchedule
                         ? 'Saving...'
@@ -2115,6 +2527,12 @@ function App() {
 
                   {schedulesLoading && schedules.length === 0 ? (
                     <p className="empty-state">Loading schedules...</p>
+                  ) : scheduleError && schedules.length === 0 ? (
+                    <p className="empty-state" role="status">
+                      {schedulesUnavailable
+                        ? 'Saved schedules are unavailable because persistent schedule storage is not initialized.'
+                        : 'Unable to load schedules. Use Refresh to try again.'}
+                    </p>
                   ) : schedules.length === 0 ? (
                     <p className="empty-state">No recurring schedules saved yet.</p>
                   ) : (
@@ -2149,6 +2567,7 @@ function App() {
                               type="button"
                               className="secondary-btn"
                               onClick={() => handleToggleSchedule(sched)}
+                              disabled={schedulesUnavailable}
                             >
                               {sched.is_enabled ? 'Pause' : 'Resume'}
                             </button>
@@ -2156,6 +2575,7 @@ function App() {
                               type="button"
                               className="secondary-btn"
                               onClick={() => handleEditSchedule(sched)}
+                              disabled={schedulesUnavailable}
                             >
                               Edit
                             </button>
@@ -2163,6 +2583,7 @@ function App() {
                               type="button"
                               className="delete-btn"
                               onClick={() => handleDeleteSchedule(sched.id)}
+                              disabled={schedulesUnavailable}
                             >
                               Delete
                             </button>
@@ -2190,7 +2611,7 @@ function App() {
                   <button
                     type="button"
                     className="secondary-btn"
-                    onClick={fetchScrapingRuns}
+                    onClick={() => fetchScrapingRuns()}
                     disabled={runsLoading}
                   >
                     {runsLoading ? 'Refreshing...' : 'Refresh Runs'}
@@ -2199,19 +2620,28 @@ function App() {
 
                 {runsLoading && scrapingRuns.length === 0 ? (
                   <p className="empty-state">Loading scraping run history...</p>
+                ) : runsError && scrapingRuns.length === 0 ? (
+                  <div>
+                    <StatusBanner type="error" message={runsError} />
+                    <button type="button" className="secondary-btn" onClick={() => fetchScrapingRuns()} disabled={runsLoading}>
+                      {runsLoading ? 'Retrying...' : 'Retry run history'}
+                    </button>
+                  </div>
                 ) : scrapingRuns.length === 0 ? (
                   <p className="empty-state">No scraping runs have been recorded yet.</p>
                 ) : (
-                  <div className="data-table-wrap">
+                  <>
+                    {runsError && <StatusBanner type="error" message={`${runsError} Previously loaded runs are retained and may be stale.`} />}
+                    <KeyboardScrollableTable label="Scraping runs table; horizontally scroll to view all columns">
                     <table className="data-table">
                       <thead>
                         <tr>
-                          <th>Source</th>
-                          <th>Status</th>
-                          <th>Records Found</th>
-                          <th>Started At</th>
-                          <th>Completed At</th>
-                          <th>Error Details</th>
+                          <th scope="col">Source</th>
+                          <th scope="col">Status</th>
+                          <th scope="col">Records Found</th>
+                          <th scope="col">Started At</th>
+                          <th scope="col">Completed At</th>
+                          <th scope="col">Error Details</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -2241,7 +2671,18 @@ function App() {
                         })}
                       </tbody>
                     </table>
-                  </div>
+                    </KeyboardScrollableTable>
+                    {hasMoreRuns && (
+                      <button
+                        type="button"
+                        className="secondary-btn"
+                        onClick={loadMoreScrapingRuns}
+                        disabled={runsLoading}
+                      >
+                        {runsLoading ? 'Loading...' : 'Load More Runs'}
+                      </button>
+                    )}
+                  </>
                 )}
               </section>
             </>
@@ -2252,10 +2693,10 @@ function App() {
             <section className="panel">
               <div className="panel-header">
                 <h3 className="panel-title">Export Freelance Opportunities</h3>
-                <span className="count-badge">{projects.length} matching records</span>
+                <span className="count-badge">Uses active filters</span>
               </div>
               <p className="muted-text" style={{ marginBottom: 20 }}>
-                Exports respect your active search and filter criteria from the Projects view.
+                Exports respect your active filters and include all matching records, even when they are beyond the projects currently loaded in the list. The export total is calculated in the downloaded file; this page does not estimate it.
               </p>
 
               <div className="exports-grid">
@@ -2296,6 +2737,72 @@ function App() {
             </section>
           )}
 
+          {/* ==================== PAGE: QUALIFIED LEADS ==================== */}
+          {activePage === 'qualified' && (
+            <QualifiedLeadsPage
+              projects={allProjects}
+              projectLoadStatus={allProjectsStatus}
+              projectLoadError={allProjectsError}
+              onRetryProjectLoad={fetchAllProjects}
+              sourceNameById={sourceNameById}
+              formatField={formatField}
+              onInspectProject={(project) => setSelectedProject(project)}
+            />
+          )}
+
+          {/* ==================== PAGE: ASSIGNMENTS ==================== */}
+          {activePage === 'assignments' && (
+            <AssignmentsPage
+              api={api}
+              isAdmin={isAdmin}
+              projects={allProjects}
+              projectLoadStatus={allProjectsStatus}
+              projectLoadError={allProjectsError}
+              onRetryProjectLoad={fetchAllProjects}
+              formatField={formatField}
+              onInspectProject={(project) => setSelectedProject(project)}
+            />
+          )}
+
+          {/* ==================== PAGE: NOTIFICATIONS ==================== */}
+          {activePage === 'notifications' && (
+            <NotificationsPage
+              api={api}
+              isAdmin={isAdmin}
+              formatTimestamp={formatTimestamp}
+              onNotificationsSynced={fetchNotifications}
+            />
+          )}
+
+          {/* ==================== PAGE: TEAM ==================== */}
+          {activePage === 'team' && (
+            <TeamPage
+              api={api}
+              isAdmin={isAdmin}
+              formatTimestamp={formatTimestamp}
+            />
+          )}
+
+          {/* ==================== PAGE: AUTOMATION ==================== */}
+          {activePage === 'automation' && (
+            <AutomationSettingsPage
+              api={api}
+              isAdmin={isAdmin}
+              fetchingTruelancer={fetchingTruelancer}
+              lastFetchResult={lastFetchResult}
+              fetchError={fetchError}
+              onDismissFetchError={() => setFetchError('')}
+              onManualFetch={handleManualTruelancerFetch}
+              onSourcesChanged={fetchSources}
+              onOpenScheduler={() => setActivePage('scheduler')}
+              schedulerStatus={schedulerStatus}
+              schedulerStatusLoading={schedulerStatusLoading}
+              schedulerStatusError={schedulerStatusError}
+              schedulesUnavailable={schedulesUnavailable}
+              formatTimestamp={formatTimestamp}
+            />
+          )}
+
           {/* ==================== PAGE: SETTINGS ==================== */}
           {activePage === 'settings' && (
             <div className="settings-grid">
@@ -2321,6 +2828,7 @@ function App() {
                   <button
                     type="button"
                     className={`theme-choice-btn ${theme === 'dark' ? 'active' : ''}`}
+                    aria-pressed={theme === 'dark'}
                     onClick={() => setTheme('dark')}
                   >
                     🌙 Dark Mode
@@ -2328,6 +2836,7 @@ function App() {
                   <button
                     type="button"
                     className={`theme-choice-btn ${theme === 'light' ? 'active' : ''}`}
+                    aria-pressed={theme === 'light'}
                     onClick={() => setTheme('light')}
                   >
                     ☀️ Light Mode
@@ -2347,8 +2856,37 @@ function App() {
               </section>
             </div>
           )}
+          {activePage === 'assistant' && React.createElement(AIAssistantPage)}
         </main>
       </div>
+
+      {React.createElement(ChatbotWidget)}
+
+      {selectedProject && (
+        <ProjectDetailModal
+          projectId={selectedProject.id}
+          initialProject={selectedProject}
+          sources={sources}
+          sourceNameById={sourceNameById}
+          api={api}
+          formatField={formatField}
+          formatTimestamp={formatTimestamp}
+          onClose={() => setSelectedProject(null)}
+          onProjectUpdated={async (updated) => {
+            setSelectedProject(updated);
+            setProjects((prev) =>
+              prev.map((item) => (item.id === updated.id ? updated : item))
+            );
+            setAllProjects((prev) =>
+              prev.map((item) => (item.id === updated.id ? updated : item))
+            );
+            await Promise.allSettled([
+              fetchAnalytics(),
+              fetchDailyOpportunities(dailyDate),
+            ]);
+          }}
+        />
+      )}
     </div>
   );
 }
