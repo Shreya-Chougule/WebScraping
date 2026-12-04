@@ -263,6 +263,8 @@ def _parse_project_records(records: Any) -> list[ExtractedProject]:
         technologies = list(dict.fromkeys(technologies))
 
         raw_url = record.get("link")
+        if not isinstance(raw_url, str) or not raw_url.strip():
+            raw_url = record.get("url")
 
         original_url = (
             raw_url.strip()
@@ -290,6 +292,26 @@ def _parse_project_records(records: Any) -> list[ExtractedProject]:
         if isinstance(country, dict):
             location = clean_text(country.get("name"))
 
+        client_name = clean_text(record.get("clientName"))
+        if client_name is None:
+            for owner_key in ("client", "user", "employer"):
+                owner = record.get(owner_key)
+                if isinstance(owner, dict):
+                    client_name = clean_text(
+                        owner.get("name") or owner.get("full_name")
+                    )
+                    if client_name:
+                        break
+
+        deadline = None
+        for deadline_key in ("deadline", "expiry_date", "expires_at"):
+            raw_deadline = record.get(deadline_key)
+            if isinstance(raw_deadline, str) and len(raw_deadline) >= 10:
+                deadline_candidate = raw_deadline[:10]
+                if re.fullmatch(r"\d{4}-\d{2}-\d{2}", deadline_candidate):
+                    deadline = deadline_candidate
+                    break
+
         project_type = infer_truelancer_project_type(
             title=title,
             description=description,
@@ -309,12 +331,13 @@ def _parse_project_records(records: Any) -> list[ExtractedProject]:
                 budget=budget,
                 currency=currency,
                 posted_date=posted_date,
-                deadline=None,
+                deadline=deadline,
                 technologies=technologies,
                 project_type=project_type,
                 source_name="Truelancer",
                 original_url=original_url,
                 pricing_type=pricing_type,
+                client_name=client_name,
                 location=location,
                 category=category,
                 confidence_score=confidence_score,
