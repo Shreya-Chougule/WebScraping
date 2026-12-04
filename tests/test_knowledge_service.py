@@ -6,6 +6,7 @@ Supabase connection, bucket creation, SQL execution, or policy changes occur.
 """
 
 from copy import deepcopy
+from datetime import datetime, timezone
 from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -27,13 +28,17 @@ from backend.src.knowledge.models import (
     UserRole,
 )
 from backend.src.knowledge.repository import (
+    DELETE_UNVERSIONED_DOCUMENT_RPC,
     DOCUMENTS_TABLE,
     REVIEW_EVENTS_TABLE,
+    REVIEW_VERSION_RPC,
     VERSIONS_TABLE,
     KnowledgeApprovalRuleError,
+    KnowledgeConflictError,
     KnowledgeNotFoundError,
     KnowledgeRepository,
     KnowledgeRepositoryError,
+    KnowledgeVersionImmutableError,
 )
 from backend.src.knowledge.service import (
     KnowledgeAuthorizationError,
@@ -153,6 +158,111 @@ class FakeStorageBucket:
         return removed
 
 
+class FakeRpcCall:
+    def __init__(self, client: "FakeSupabaseClient", fn_name: str, params: dict):
+        self._client = client
+        self._fn_name = fn_name
+        self._params = deepcopy(params)
+
+    def execute(self):
+        self._client.rpc_calls.append((self._fn_name, deepcopy(self._params)))
+        snapshot = deepcopy(self._client.store)
+        try:
+            if self._fn_name == REVIEW_VERSION_RPC:
+                return SimpleNamespace(data=self._exec_review_rpc())
+            if self._fn_name == DELETE_UNVERSIONED_DOCUMENT_RPC:
+                return SimpleNamespace(data=self._exec_delete_unversioned_rpc())
+            raise RuntimeError(f"Unknown RPC function: {self._fn_name}")
+        except Exception:
+            self._client.store = snapshot
+            raise
+
+    def _exec_review_rpc(self) -> dict:
+        org_id = self._params["p_organization_id"]
+        doc_id = self._params["p_document_id"]
+        ver_id = self._params["p_version_id"]
+        actor_id = self._params["p_actor_id"]
+        decision = self._params["p_decision"]
+        notes = self._params.get("p_notes")
+        event_id = self._params["p_event_id"]
+
+        docs = self._client.store[DOCUMENTS_TABLE]
+        doc = next(
+            (d for d in docs if d["id"] == doc_id and d["organization_id"] == org_id),
+            None,
+        )
+        if doc is None:
+            raise RuntimeError("DOCUMENT_NOT_FOUND: document not found")
+        if doc["status"] == DocumentStatus.RETIRED.value:
+            raise RuntimeError("DOCUMENT_RETIRED: document is retired")
+
+        versions = self._client.store[VERSIONS_TABLE]
+        ver = next(
+            (
+                v
+                for v in versions
+                if v["id"] == ver_id
+                and v["document_id"] == doc_id
+                and v["organization_id"] == org_id
+            ),
+            None,
+        )
+        if ver is None:
+            raise RuntimeError("VERSION_NOT_FOUND: version not found")
+        if ver["approval_status"] != ApprovalStatus.PENDING.value:
+            raise RuntimeError("VERSION_ALREADY_REVIEWED: review decision already recorded")
+        if (
+            decision == ApprovalStatus.APPROVED.value
+            and ver["processing_status"] != ProcessingStatus.COMPLETED.value
+        ):
+            raise RuntimeError("PROCESSING_NOT_COMPLETED: processing not completed")
+
+        decided_at = datetime.now(timezone.utc).isoformat()
+        ver["approval_status"] = decision
+        ver["approved_by"] = actor_id if decision == ApprovalStatus.APPROVED.value else None
+        ver["approved_at"] = decided_at if decision == ApprovalStatus.APPROVED.value else None
+        ver["review_notes"] = notes
+
+        event_row = {
+            "id": event_id,
+            "document_id": doc_id,
+            "version_id": ver_id,
+            "organization_id": org_id,
+            "actor_id": actor_id,
+            "action": decision,
+            "created_at": decided_at,
+            "notes": notes,
+        }
+        self._client.store[REVIEW_EVENTS_TABLE].append(event_row)
+        return {"version": deepcopy(ver), "review_event": deepcopy(event_row)}
+
+    def _exec_delete_unversioned_rpc(self) -> bool:
+        org_id = self._params["p_organization_id"]
+        doc_id = self._params["p_document_id"]
+        docs = self._client.store[DOCUMENTS_TABLE]
+        versions = self._client.store[VERSIONS_TABLE]
+
+        target_index = next(
+            (
+                idx
+                for idx, d in enumerate(docs)
+                if d["id"] == doc_id and d["organization_id"] == org_id
+            ),
+            None,
+        )
+        if target_index is None:
+            return False
+
+        if any(
+            v["document_id"] == doc_id and v["organization_id"] == org_id
+            for v in versions
+        ):
+            return False
+
+        docs.pop(target_index)
+        return True
+
+
 class FakeSupabaseClient:
     def __init__(self):
         self.store: dict[str, list[dict]] = {
@@ -164,6 +274,7 @@ class FakeSupabaseClient:
         self.bucket_handle = FakeStorageBucket(self.storage_objects)
         self.storage = MagicMock()
         self.storage.from_.side_effect = self._from_bucket
+        self.rpc_calls: list[tuple[str, dict]] = []
 
     def _from_bucket(self, bucket_name: str) -> FakeStorageBucket:
         assert bucket_name == BUCKET_NAME
@@ -171,6 +282,9 @@ class FakeSupabaseClient:
 
     def table(self, table_name: str) -> FakeTableQuery:
         return FakeTableQuery(self.store, table_name)
+
+    def rpc(self, fn_name: str, params: dict) -> FakeRpcCall:
+        return FakeRpcCall(self, fn_name, params)
 
 
 def make_docx_bytes(text: str = "Trident Techserv SaaS and AI Automation Overview") -> bytes:
@@ -894,3 +1008,152 @@ def test_only_admin_can_approve_reject_or_retire_and_approved_knowledge_is_stric
             filename="catalog_v3.docx",
             file_bytes=make_docx_bytes("New content on retired doc"),
         )
+
+
+# ============================================================
+# PR #2 SAFEGUARDS: INITIAL UPLOAD CLEANUP & CONCURRENT REVIEW
+# ============================================================
+
+
+def test_initial_upload_storage_failure_atomically_cleans_up_only_new_document():
+    client, _repo, _storage, service = make_service()
+
+    # Create an unrelated existing document in the same org
+    existing = service.create_document(
+        organization_id="org-trident",
+        actor_id="employee-1",
+        title="Existing Unrelated Document",
+    )
+
+    client.bucket_handle.upload = MagicMock(
+        side_effect=RuntimeError("Storage service unavailable")
+    )
+
+    with pytest.raises(KnowledgeStorageError):
+        service.create_document_and_upload_version(
+            organization_id="org-trident",
+            actor_id="employee-1",
+            title="New Failed Document",
+            filename="failed.pdf",
+            file_bytes=make_pdf_bytes("Valid content"),
+        )
+
+    # Newly created empty document was atomically cleaned up via RPC; unrelated doc untouched
+    remaining_docs = service.list_documents("org-trident", include_retired=True)
+    assert [d.id for d in remaining_docs] == [existing.id]
+    assert client.store[VERSIONS_TABLE] == []
+    assert client.rpc_calls[-1][0] == DELETE_UNVERSIONED_DOCUMENT_RPC
+
+
+def test_initial_upload_version_insert_failure_cleans_up_storage_and_new_document():
+    client, repository, _storage, service = make_service()
+    existing = service.create_document(
+        organization_id="org-trident",
+        actor_id="employee-1",
+        title="Existing Unrelated Document",
+    )
+
+    with patch.object(
+        repository,
+        "create_version",
+        side_effect=KnowledgeRepositoryError("Could not create the document version."),
+    ):
+        with pytest.raises(KnowledgeRepositoryError):
+            service.create_document_and_upload_version(
+                organization_id="org-trident",
+                actor_id="employee-1",
+                title="Orphan Risk Document",
+                filename="orphan.pdf",
+                file_bytes=make_pdf_bytes("Valid content"),
+            )
+
+    # Both the uploaded Storage object AND the new empty document were cleaned up
+    assert client.storage_objects == {}
+    remaining_docs = service.list_documents("org-trident", include_retired=True)
+    assert [d.id for d in remaining_docs] == [existing.id]
+
+
+def test_initial_upload_preserves_document_if_version_was_already_persisted():
+    client, repository, _storage, service = make_service()
+
+    # Version IS persisted, then DB fails during PROCESSING transition
+    with patch.object(
+        repository,
+        "record_processing_result",
+        side_effect=RuntimeError("DB temporarily unavailable"),
+    ):
+        with pytest.raises(KnowledgeServiceError):
+            service.create_document_and_upload_version(
+                organization_id="org-trident",
+                actor_id="employee-1",
+                title="Persisted Version Doc",
+                filename="persisted.pdf",
+                file_bytes=make_pdf_bytes("Valid content"),
+            )
+
+    # Atomic RPC refused to delete the document because its v1 version exists
+    assert len(client.store[DOCUMENTS_TABLE]) == 1
+    assert len(client.store[VERSIONS_TABLE]) == 1
+    assert client.store[VERSIONS_TABLE][0]["processing_status"] == "pending"
+
+
+def test_initial_upload_cleanup_failure_does_not_mask_original_error():
+    client, repository, _storage, service = make_service()
+    client.bucket_handle.upload = MagicMock(side_effect=RuntimeError("Storage outage"))
+
+    with patch.object(
+        repository,
+        "delete_document_if_unversioned",
+        side_effect=KnowledgeRepositoryError("Cleanup unavailable"),
+    ):
+        with pytest.raises(KnowledgeStorageError, match="Could not upload the document"):
+            service.create_document_and_upload_version(
+                organization_id="org-trident",
+                actor_id="employee-1",
+                title="New Doc",
+                filename="new.pdf",
+                file_bytes=make_pdf_bytes("Valid content"),
+            )
+
+
+def test_service_concurrent_admin_review_preserves_admin_check_and_returns_conflict():
+    _client, _repo, _storage, service = make_service()
+    upload = service.create_document_and_upload_version(
+        organization_id="org-trident",
+        actor_id="employee-1",
+        title="Concurrent Review Doc",
+        filename="review.docx",
+        file_bytes=make_docx_bytes("Verified capabilities"),
+    )
+
+    # Non-admin still rejected BEFORE RPC
+    with pytest.raises(KnowledgeAuthorizationError):
+        service.approve_version(
+            organization_id="org-trident",
+            document_id=upload.document.id,
+            version_id=upload.version.id,
+            actor_id="emp-1",
+            actor_role=UserRole.EMPLOYEE,
+        )
+
+    # First admin approves -> succeeds
+    approved, _ = service.approve_version(
+        organization_id="org-trident",
+        document_id=upload.document.id,
+        version_id=upload.version.id,
+        actor_id="admin-1",
+        actor_role=UserRole.ADMIN,
+    )
+    assert approved.approval_status == ApprovalStatus.APPROVED
+
+    # Second concurrent admin gets conflict error
+    with pytest.raises(KnowledgeConflictError) as exc_info:
+        service.reject_version(
+            organization_id="org-trident",
+            document_id=upload.document.id,
+            version_id=upload.version.id,
+            actor_id="admin-2",
+            actor_role=UserRole.ADMIN,
+            notes="Too late",
+        )
+    assert isinstance(exc_info.value, KnowledgeVersionImmutableError)

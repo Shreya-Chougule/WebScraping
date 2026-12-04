@@ -35,11 +35,33 @@ DOCUMENTS_TABLE = "knowledge_documents"
 VERSIONS_TABLE = "knowledge_document_versions"
 REVIEW_EVENTS_TABLE = "knowledge_review_events"
 
+REVIEW_VERSION_RPC = "review_knowledge_document_version"
+DELETE_UNVERSIONED_DOCUMENT_RPC = "delete_knowledge_document_if_unversioned"
+
 _DUPLICATE_KEY_MARKERS = (
     "23505",
     "duplicate key",
     "unique constraint",
+    "uq_knowledge_versions_doc_ver",
+    "uq_knowledge_versions_storage_path",
     "already exists",
+)
+
+_ALREADY_REVIEWED_MARKERS = (
+    "version_already_reviewed",
+    "already been reviewed",
+    "already reviewed",
+    "review conflict",
+)
+
+_NOT_FOUND_MARKERS = (
+    "document_not_found",
+    "version_not_found",
+)
+
+_APPROVAL_RULE_MARKERS = (
+    "document_retired",
+    "processing_not_completed",
 )
 
 
@@ -51,12 +73,12 @@ class KnowledgeNotFoundError(KnowledgeRepositoryError):
     """Raised when a document or version is not found in the organization."""
 
 
-class KnowledgeVersionImmutableError(KnowledgeRepositoryError):
-    """Raised when attempting to overwrite or mutate an immutable version."""
-
-
 class KnowledgeConflictError(KnowledgeRepositoryError):
-    """Raised when a persistence operation violates a uniqueness constraint."""
+    """Raised when a persistence operation violates a uniqueness or concurrency rule."""
+
+
+class KnowledgeVersionImmutableError(KnowledgeConflictError):
+    """Raised when attempting to overwrite or mutate an immutable version or decision."""
 
 
 class KnowledgeApprovalRuleError(KnowledgeRepositoryError):
@@ -102,6 +124,11 @@ def _serialize_datetime(value: datetime | None) -> str | None:
 def _is_duplicate_key_error(exc: Exception) -> bool:
     message = str(exc).lower()
     return any(marker in message for marker in _DUPLICATE_KEY_MARKERS)
+
+
+def _matches_any_marker(exc: Exception, markers: tuple[str, ...]) -> bool:
+    message = str(exc).lower()
+    return any(marker in message for marker in markers)
 
 
 def _row_to_document(row: dict[str, Any], expected_org_id: str) -> KnowledgeDocument:
@@ -406,6 +433,55 @@ class KnowledgeRepository:
 
         return _row_to_document(rows[0], org_id)
 
+    def delete_document_if_unversioned(
+        self,
+        organization_id: str,
+        document_id: str,
+    ) -> bool:
+        """
+        Atomically delete a newly created document ONLY if it belongs to
+        `organization_id` and has zero persisted versions.
+
+        Delegates to a PostgreSQL RPC function (`delete_knowledge_document_if_unversioned`)
+        so checking for versions and deleting the document execute atomically
+        inside one database transaction without a check-then-delete race.
+        """
+        org_id = _require_non_empty(organization_id, "organization_id")
+        doc_id = _require_non_empty(document_id, "document_id")
+
+        if not hasattr(self._client, "rpc"):
+            raise KnowledgeRepositoryError(
+                "Atomic cleanup requires a Supabase client with RPC support."
+            )
+
+        try:
+            response = (
+                self._client.rpc(
+                    DELETE_UNVERSIONED_DOCUMENT_RPC,
+                    {
+                        "p_organization_id": org_id,
+                        "p_document_id": doc_id,
+                    },
+                )
+                .execute()
+            )
+        except Exception as exc:
+            raise KnowledgeRepositoryError(
+                "Could not clean up the unversioned knowledge document."
+            ) from exc
+
+        data = getattr(response, "data", None)
+        if isinstance(data, bool):
+            return data
+        if isinstance(data, list) and data and isinstance(data[0], bool):
+            return data[0]
+        if isinstance(data, dict) and isinstance(data.get("deleted"), bool):
+            return data["deleted"]
+
+        raise KnowledgeRepositoryError(
+            "Atomic cleanup RPC returned an invalid response."
+        )
+
     # ============================================================
     # DOCUMENT VERSION OPERATIONS (IMMUTABLE SUBMISSIONS)
     # ============================================================
@@ -685,6 +761,7 @@ class KnowledgeRepository:
                 .update(update_payload)
                 .eq("organization_id", org_id)
                 .eq("id", ver_id)
+                .eq("approval_status", ApprovalStatus.PENDING.value)
                 .execute()
             )
         except Exception as exc:
@@ -694,12 +771,14 @@ class KnowledgeRepository:
 
         rows = getattr(response, "data", None) or []
         if not rows:
-            raise KnowledgeNotFoundError("Document version was not found.")
+            raise KnowledgeVersionImmutableError(
+                "Document version could not be updated because it is no longer pending."
+            )
 
         return _row_to_version(rows[0], org_id)
 
     # ============================================================
-    # REVIEW DECISIONS & AUDIT HISTORY
+    # REVIEW DECISIONS & AUDIT HISTORY (ATOMIC TRANSACTIONAL RPC)
     # ============================================================
 
     def _record_review_decision(
@@ -711,6 +790,15 @@ class KnowledgeRepository:
         decision: ApprovalStatus,
         notes: str | None = None,
     ) -> tuple[KnowledgeDocumentVersion, KnowledgeReviewEvent]:
+        """
+        Atomically transition a PENDING version to APPROVED or REJECTED and
+        insert its KnowledgeReviewEvent inside a single PostgreSQL RPC transaction.
+
+        Concurrency protection:
+        The RPC updates the version ONLY when `approval_status = 'pending'`.
+        Concurrent or duplicate review attempts raise KnowledgeVersionImmutableError
+        (subclass of KnowledgeConflictError) with zero partial writes.
+        """
         org_id = _require_non_empty(organization_id, "organization_id")
         doc_id = _require_non_empty(document_id, "document_id")
         ver_id = _require_non_empty(version_id, "version_id")
@@ -723,94 +811,69 @@ class KnowledgeRepository:
         if decision == ApprovalStatus.REJECTED and not cleaned_notes:
             raise ValueError("Rejection requires non-empty review notes.")
 
-        document = self.get_document(org_id, doc_id)
-        if document is None:
-            raise KnowledgeNotFoundError("Knowledge document was not found.")
-
-        if document.status == DocumentStatus.RETIRED:
-            raise KnowledgeApprovalRuleError(
-                "Cannot approve or reject a version belonging to a retired document."
+        if not hasattr(self._client, "rpc"):
+            raise KnowledgeRepositoryError(
+                "Atomic review decisions require a Supabase client with RPC support."
             )
 
-        version = self.get_version(org_id, ver_id)
-        if version is None or version.document_id != doc_id:
-            raise KnowledgeNotFoundError(
-                "Document version was not found for this document."
-            )
-
-        if version.approval_status != ApprovalStatus.PENDING:
-            raise KnowledgeVersionImmutableError(
-                "A review decision has already been recorded for this version."
-            )
-
-        if (
-            decision == ApprovalStatus.APPROVED
-            and version.processing_status != ProcessingStatus.COMPLETED
-        ):
-            raise KnowledgeApprovalRuleError(
-                "Only versions with completed processing may be approved."
-            )
-
-        decided_at = datetime.now(timezone.utc)
-        version_update = {
-            "approval_status": decision.value,
-            "approved_by": reviewer_id if decision == ApprovalStatus.APPROVED else None,
-            "approved_at": (
-                _serialize_datetime(decided_at)
-                if decision == ApprovalStatus.APPROVED
-                else None
-            ),
-            "review_notes": cleaned_notes,
+        rpc_params = {
+            "p_organization_id": org_id,
+            "p_document_id": doc_id,
+            "p_version_id": ver_id,
+            "p_actor_id": reviewer_id,
+            "p_decision": decision.value,
+            "p_notes": cleaned_notes,
+            "p_event_id": str(uuid.uuid4()),
         }
 
         try:
-            version_resp = (
-                self._client.table(VERSIONS_TABLE)
-                .update(version_update)
-                .eq("organization_id", org_id)
-                .eq("id", ver_id)
+            response = (
+                self._client.rpc(REVIEW_VERSION_RPC, rpc_params)
                 .execute()
             )
         except Exception as exc:
+            if _matches_any_marker(exc, _ALREADY_REVIEWED_MARKERS):
+                raise KnowledgeVersionImmutableError(
+                    "A review decision has already been recorded for this version."
+                ) from exc
+            if _matches_any_marker(exc, ("document_retired",)):
+                raise KnowledgeApprovalRuleError(
+                    "Cannot approve or reject a version belonging to a retired document."
+                ) from exc
+            if _matches_any_marker(exc, ("processing_not_completed",)):
+                raise KnowledgeApprovalRuleError(
+                    "Only versions with completed processing may be approved."
+                ) from exc
+            if _matches_any_marker(exc, _NOT_FOUND_MARKERS):
+                raise KnowledgeNotFoundError(
+                    "Knowledge document or version was not found in this organization."
+                ) from exc
+            if _is_duplicate_key_error(exc):
+                raise KnowledgeVersionImmutableError(
+                    "A review decision has already been recorded for this version."
+                ) from exc
             raise KnowledgeRepositoryError(
-                "Could not update document version review status."
+                "Could not record the review decision."
             ) from exc
 
-        version_rows = getattr(version_resp, "data", None) or []
-        if not version_rows:
-            raise KnowledgeNotFoundError("Document version was not found.")
+        payload = getattr(response, "data", None)
+        if isinstance(payload, list):
+            payload = payload[0] if payload else None
 
-        updated_version = _row_to_version(version_rows[0], org_id)
-
-        event_payload = {
-            "id": str(uuid.uuid4()),
-            "document_id": doc_id,
-            "version_id": ver_id,
-            "organization_id": org_id,
-            "actor_id": reviewer_id,
-            "action": decision.value,
-            "created_at": _serialize_datetime(decided_at),
-            "notes": cleaned_notes,
-        }
-
-        try:
-            event_resp = (
-                self._client.table(REVIEW_EVENTS_TABLE)
-                .insert(event_payload)
-                .execute()
-            )
-        except Exception as exc:
+        if not isinstance(payload, dict):
             raise KnowledgeRepositoryError(
-                "Could not record the knowledge review event."
-            ) from exc
-
-        event_rows = getattr(event_resp, "data", None) or []
-        if not event_rows:
-            raise KnowledgeRepositoryError(
-                "Review event insertion returned no persisted record."
+                "Review decision RPC returned an invalid payload."
             )
 
-        review_event = _row_to_review_event(event_rows[0], org_id)
+        version_row = payload.get("version")
+        event_row = payload.get("review_event")
+        if not isinstance(version_row, dict) or not isinstance(event_row, dict):
+            raise KnowledgeRepositoryError(
+                "Review decision RPC response is missing version or review_event data."
+            )
+
+        updated_version = _row_to_version(version_row, org_id)
+        review_event = _row_to_review_event(event_row, org_id)
         return updated_version, review_event
 
     def record_approval(

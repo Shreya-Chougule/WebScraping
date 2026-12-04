@@ -441,14 +441,28 @@ class KnowledgeBaseService:
             description=description,
             category=category,
         )
-        version = self.upload_document_version(
-            organization_id=organization_id,
-            document_id=document.id,
-            actor_id=actor_id,
-            filename=filename,
-            file_bytes=file_bytes,
-            max_file_size=effective_max_size,
-        )
+        try:
+            version = self.upload_document_version(
+                organization_id=document.organization_id,
+                document_id=document.id,
+                actor_id=actor_id,
+                filename=filename,
+                file_bytes=file_bytes,
+                max_file_size=effective_max_size,
+            )
+        except Exception:
+            # Atomically clean up ONLY this newly created document if no
+            # initial version was persisted. Never deletes unrelated or
+            # already-versioned documents, and never masks the original error.
+            try:
+                self._repository.delete_document_if_unversioned(
+                    organization_id=document.organization_id,
+                    document_id=document.id,
+                )
+            except KnowledgeRepositoryError:
+                pass
+            raise
+
         return UploadVersionResult(document=document, version=version)
 
     # ============================================================

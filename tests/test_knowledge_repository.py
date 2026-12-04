@@ -6,8 +6,10 @@ connection, migrations, buckets, or Storage policies are touched.
 """
 
 from copy import deepcopy
+from datetime import datetime, timezone
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -20,8 +22,10 @@ from backend.src.knowledge.models import (
     ProcessingStatus,
 )
 from backend.src.knowledge.repository import (
+    DELETE_UNVERSIONED_DOCUMENT_RPC,
     DOCUMENTS_TABLE,
     REVIEW_EVENTS_TABLE,
+    REVIEW_VERSION_RPC,
     VERSIONS_TABLE,
     KnowledgeApprovalRuleError,
     KnowledgeConflictError,
@@ -80,6 +84,24 @@ class FakeTableQuery:
                 raise RuntimeError(
                     "duplicate key value violates unique constraint (23505)"
                 )
+            if self._table_name == VERSIONS_TABLE:
+                if any(
+                    existing.get("document_id") == record.get("document_id")
+                    and existing.get("version_number") == record.get("version_number")
+                    for existing in rows
+                ):
+                    raise RuntimeError(
+                        "duplicate key value violates unique constraint "
+                        '"uq_knowledge_versions_doc_ver" (23505)'
+                    )
+                if any(
+                    existing.get("storage_path") == record.get("storage_path")
+                    for existing in rows
+                ):
+                    raise RuntimeError(
+                        "duplicate key value violates unique constraint "
+                        '"uq_knowledge_versions_storage_path" (23505)'
+                    )
             rows.append(record)
             return SimpleNamespace(data=[deepcopy(record)])
 
@@ -106,8 +128,120 @@ class FakeTableQuery:
         raise AssertionError(f"Unsupported operation: {self._op}")
 
 
+class FakeRpcCall:
+    """Simulates atomic PostgreSQL RPC execution with transaction rollback."""
+
+    def __init__(self, client: "FakeSupabaseClient", fn_name: str, params: dict):
+        self._client = client
+        self._fn_name = fn_name
+        self._params = deepcopy(params)
+
+    def execute(self):
+        self._client.rpc_calls.append((self._fn_name, deepcopy(self._params)))
+        snapshot = deepcopy(self._client.store)
+        try:
+            if self._fn_name == REVIEW_VERSION_RPC:
+                return SimpleNamespace(data=self._exec_review_rpc())
+            if self._fn_name == DELETE_UNVERSIONED_DOCUMENT_RPC:
+                return SimpleNamespace(data=self._exec_delete_unversioned_rpc())
+            raise RuntimeError(f"Unknown RPC function: {self._fn_name}")
+        except Exception:
+            # Transactional rollback on any error inside the RPC
+            self._client.store = snapshot
+            raise
+
+    def _exec_review_rpc(self) -> dict:
+        org_id = self._params["p_organization_id"]
+        doc_id = self._params["p_document_id"]
+        ver_id = self._params["p_version_id"]
+        actor_id = self._params["p_actor_id"]
+        decision = self._params["p_decision"]
+        notes = self._params.get("p_notes")
+        event_id = self._params["p_event_id"]
+
+        docs = self._client.store[DOCUMENTS_TABLE]
+        doc = next(
+            (d for d in docs if d["id"] == doc_id and d["organization_id"] == org_id),
+            None,
+        )
+        if doc is None:
+            raise RuntimeError("DOCUMENT_NOT_FOUND: document not found")
+        if doc["status"] == DocumentStatus.RETIRED.value:
+            raise RuntimeError("DOCUMENT_RETIRED: document is retired")
+
+        versions = self._client.store[VERSIONS_TABLE]
+        ver = next(
+            (
+                v
+                for v in versions
+                if v["id"] == ver_id
+                and v["document_id"] == doc_id
+                and v["organization_id"] == org_id
+            ),
+            None,
+        )
+        if ver is None:
+            raise RuntimeError("VERSION_NOT_FOUND: version not found")
+        if ver["approval_status"] != ApprovalStatus.PENDING.value:
+            raise RuntimeError("VERSION_ALREADY_REVIEWED: review decision already recorded")
+        if (
+            decision == ApprovalStatus.APPROVED.value
+            and ver["processing_status"] != ProcessingStatus.COMPLETED.value
+        ):
+            raise RuntimeError("PROCESSING_NOT_COMPLETED: processing not completed")
+
+        decided_at = datetime.now(timezone.utc).isoformat()
+        ver["approval_status"] = decision
+        ver["approved_by"] = actor_id if decision == ApprovalStatus.APPROVED.value else None
+        ver["approved_at"] = decided_at if decision == ApprovalStatus.APPROVED.value else None
+        ver["review_notes"] = notes
+
+        if self._client.fail_review_event_insert:
+            raise RuntimeError("Simulated review event insert failure inside transaction")
+
+        event_row = {
+            "id": event_id,
+            "document_id": doc_id,
+            "version_id": ver_id,
+            "organization_id": org_id,
+            "actor_id": actor_id,
+            "action": decision,
+            "created_at": decided_at,
+            "notes": notes,
+        }
+        self._client.store[REVIEW_EVENTS_TABLE].append(event_row)
+        return {"version": deepcopy(ver), "review_event": deepcopy(event_row)}
+
+    def _exec_delete_unversioned_rpc(self) -> bool:
+        org_id = self._params["p_organization_id"]
+        doc_id = self._params["p_document_id"]
+        docs = self._client.store[DOCUMENTS_TABLE]
+        versions = self._client.store[VERSIONS_TABLE]
+
+        target_index = next(
+            (
+                idx
+                for idx, d in enumerate(docs)
+                if d["id"] == doc_id and d["organization_id"] == org_id
+            ),
+            None,
+        )
+        if target_index is None:
+            return False
+
+        has_versions = any(
+            v["document_id"] == doc_id and v["organization_id"] == org_id
+            for v in versions
+        )
+        if has_versions:
+            return False
+
+        docs.pop(target_index)
+        return True
+
+
 class FakeSupabaseClient:
-    """In-memory mock Supabase client supporting .table(...)."""
+    """In-memory mock Supabase client supporting .table(...) and transactional .rpc(...)."""
 
     def __init__(self):
         self.store: dict[str, list[dict]] = {
@@ -116,11 +250,16 @@ class FakeSupabaseClient:
             REVIEW_EVENTS_TABLE: [],
         }
         self.queries: list[tuple[str, FakeTableQuery]] = []
+        self.rpc_calls: list[tuple[str, dict]] = []
+        self.fail_review_event_insert: bool = False
 
     def table(self, table_name: str) -> FakeTableQuery:
         query = FakeTableQuery(self.store, table_name)
         self.queries.append((table_name, query))
         return query
+
+    def rpc(self, fn_name: str, params: dict) -> FakeRpcCall:
+        return FakeRpcCall(self, fn_name, params)
 
 
 def make_document(
@@ -595,3 +734,177 @@ def test_repository_sanitizes_sdk_errors_without_leaking_credentials():
 
     assert secret not in str(exc_info.value)
     assert "Could not list knowledge documents." in str(exc_info.value)
+
+
+# ============================================================
+# PR #2 SAFEGUARDS: ATOMIC RPC, CONCURRENCY, DB UNIQUENESS, ATOMIC CLEANUP
+# ============================================================
+
+
+def test_review_decision_uses_atomic_rpc_and_rolls_back_on_event_insert_failure():
+    client = FakeSupabaseClient()
+    repo = KnowledgeRepository(client)
+    repo.create_document("org-alpha", make_document("doc-1", "org-alpha"))
+    repo.create_version("org-alpha", make_version("ver-1", "doc-1", "org-alpha", 1))
+    repo.record_processing_result(
+        "org-alpha", "ver-1", ProcessingStatus.COMPLETED, extracted_data={"ok": True}
+    )
+
+    # Simulate failure inserting the review audit event inside the DB transaction
+    client.fail_review_event_insert = True
+    with pytest.raises(KnowledgeRepositoryError, match="Could not record the review decision"):
+        repo.record_approval("org-alpha", "doc-1", "ver-1", "admin-1")
+
+    # Transaction rolled back: version MUST still be PENDING and zero review events exist
+    version_after = repo.get_version("org-alpha", "ver-1")
+    assert version_after is not None
+    assert version_after.approval_status == ApprovalStatus.PENDING
+    assert version_after.approved_by is None
+    assert repo.list_review_events("org-alpha", document_id="doc-1") == []
+    assert client.rpc_calls[-1][0] == REVIEW_VERSION_RPC
+
+
+def test_concurrent_approval_and_rejection_only_first_succeeds_and_second_conflicts():
+    client = FakeSupabaseClient()
+    repo = KnowledgeRepository(client)
+    repo.create_document("org-alpha", make_document("doc-1", "org-alpha"))
+    repo.create_version("org-alpha", make_version("ver-1", "doc-1", "org-alpha", 1))
+    repo.record_processing_result(
+        "org-alpha", "ver-1", ProcessingStatus.COMPLETED, extracted_data={"ok": True}
+    )
+
+    # First reviewer approves while PENDING -> succeeds
+    approved, event = repo.record_approval("org-alpha", "doc-1", "ver-1", "admin-1")
+    assert approved.approval_status == ApprovalStatus.APPROVED
+    assert event.actor_id == "admin-1"
+
+    # Second concurrent reviewer attempts approval or rejection -> conflict error
+    with pytest.raises(KnowledgeConflictError) as approve_exc:
+        repo.record_approval("org-alpha", "doc-1", "ver-1", "admin-2")
+    assert isinstance(approve_exc.value, KnowledgeVersionImmutableError)
+
+    with pytest.raises(KnowledgeConflictError) as reject_exc:
+        repo.record_rejection(
+            "org-alpha", "doc-1", "ver-1", "admin-2", notes="Concurrent rejection"
+        )
+    assert isinstance(reject_exc.value, KnowledgeVersionImmutableError)
+
+    # Only the first review event was recorded and approval stayed owned by admin-1
+    events = repo.list_review_events("org-alpha", document_id="doc-1")
+    assert len(events) == 1
+    assert events[0].actor_id == "admin-1"
+    current = repo.get_version("org-alpha", "ver-1")
+    assert current is not None and current.approved_by == "admin-1"
+
+
+def test_database_unique_constraint_protects_version_number_even_under_race():
+    client = FakeSupabaseClient()
+    repo = KnowledgeRepository(client)
+    repo.create_document("org-alpha", make_document("doc-1", "org-alpha"))
+    repo.create_version("org-alpha", make_version("ver-1", "doc-1", "org-alpha", 1))
+
+    # Simulate a race where the read-before-insert check returns [] right before
+    # another worker inserts version 1, so the DB UNIQUE(document_id, version_number)
+    # constraint must catch the duplicate on INSERT.
+    with patch.object(repo, "list_version_history", return_value=[]):
+        with pytest.raises(KnowledgeConflictError) as exc_info:
+            repo.create_version(
+                "org-alpha",
+                make_version("ver-1-raced", "doc-1", "org-alpha", 1, filename="race.pdf"),
+            )
+
+    assert isinstance(exc_info.value, KnowledgeVersionImmutableError)
+    assert len(client.store[VERSIONS_TABLE]) == 1
+
+
+def test_delete_document_if_unversioned_is_atomic_and_respects_org_and_versions():
+    client = FakeSupabaseClient()
+    repo = KnowledgeRepository(client)
+
+    repo.create_document("org-alpha", make_document("doc-empty", "org-alpha"))
+    repo.create_document("org-alpha", make_document("doc-keep", "org-alpha"))
+    repo.create_document("org-alpha", make_document("doc-versioned", "org-alpha"))
+    repo.create_version(
+        "org-alpha", make_version("ver-1", "doc-versioned", "org-alpha", 1)
+    )
+    repo.create_document("org-beta", make_document("doc-beta-empty", "org-beta"))
+
+    # Cross-org cleanup must NOT delete org-alpha's document
+    assert repo.delete_document_if_unversioned("org-beta", "doc-empty") is False
+    assert repo.get_document("org-alpha", "doc-empty") is not None
+
+    # Versioned document must NOT be deleted
+    assert repo.delete_document_if_unversioned("org-alpha", "doc-versioned") is False
+    assert repo.get_document("org-alpha", "doc-versioned") is not None
+
+    # Unversioned document in the owning org IS atomically deleted via RPC
+    assert repo.delete_document_if_unversioned("org-alpha", "doc-empty") is True
+    assert client.rpc_calls[-1] == (
+        DELETE_UNVERSIONED_DOCUMENT_RPC,
+        {"p_organization_id": "org-alpha", "p_document_id": "doc-empty"},
+    )
+    assert repo.get_document("org-alpha", "doc-empty") is None
+
+    # Unrelated documents remain completely intact
+    assert repo.get_document("org-alpha", "doc-keep") is not None
+    assert repo.get_document("org-alpha", "doc-versioned") is not None
+    assert repo.get_document("org-beta", "doc-beta-empty") is not None
+
+
+def test_delete_document_if_unversioned_sanitizes_rpc_errors():
+    mock_client = MagicMock()
+    secret = "sb-service-role-cleanup-secret"
+    mock_client.rpc.return_value.execute.side_effect = RuntimeError(
+        f"RPC error key={secret}"
+    )
+
+    repo = KnowledgeRepository(mock_client)
+    with pytest.raises(KnowledgeRepositoryError) as exc_info:
+        repo.delete_document_if_unversioned("org-alpha", "doc-1")
+
+    assert secret not in str(exc_info.value)
+    assert "Could not clean up the unversioned knowledge document." in str(exc_info.value)
+
+
+def test_proposed_sql_and_storage_policy_files_meet_security_safeguards():
+    proposals_dir = (
+        Path(__file__).resolve().parents[1]
+        / "backend"
+        / "src"
+        / "knowledge"
+        / "proposals"
+    )
+    migration_sql = (proposals_dir / "06_company_knowledge_base.sql").read_text(
+        encoding="utf-8"
+    )
+    storage_sql = (proposals_dir / "storage_company_knowledge_policies.sql").read_text(
+        encoding="utf-8"
+    )
+
+    # All three tables + non-redundant unique constraints + matching composite FKs
+    assert "public.knowledge_documents" in migration_sql
+    assert "public.knowledge_document_versions" in migration_sql
+    assert "public.knowledge_review_events" in migration_sql
+    assert "UNIQUE (id, organization_id)" in migration_sql
+    assert "FOREIGN KEY (document_id, organization_id)" in migration_sql
+    assert "UNIQUE (document_id, version_number)" in migration_sql
+    assert "UNIQUE (organization_id, document_id, version_number)" not in migration_sql
+    assert "UNIQUE (id, document_id, organization_id)" in migration_sql
+    assert "FOREIGN KEY (version_id, document_id, organization_id)" in migration_sql
+
+    # RPC security safeguards: safe search_path + service_role execute only
+    assert "public.review_knowledge_document_version" in migration_sql
+    assert "public.delete_knowledge_document_if_unversioned" in migration_sql
+    assert "SET search_path = ''" in migration_sql
+    assert "REVOKE ALL ON FUNCTION public.review_knowledge_document_version" in migration_sql
+    assert "GRANT EXECUTE ON FUNCTION public.review_knowledge_document_version" in migration_sql
+    assert "TO service_role;" in migration_sql
+    assert "AND v.approval_status = 'pending'" in migration_sql
+
+    # Private Storage bucket & service_role-only immutable policies (no UPDATE policy)
+    assert "'company-knowledge'" in storage_sql
+    assert "FALSE," in storage_sql
+    assert "FOR UPDATE" not in storage_sql
+    assert "TO service_role" in storage_sql
+    assert "TO anon" not in storage_sql
+    assert "TO authenticated" not in storage_sql
