@@ -1,4 +1,5 @@
 ﻿
+import os
 import uuid
 import logging
 from datetime import datetime, timezone
@@ -22,6 +23,19 @@ _fallback_notifications: List[Dict[str, Any]] = [
 
 # Individual read receipts: (notification_id, user_id).
 _fallback_notification_reads: Set[Tuple[str, str]] = set()
+
+
+def _test_fallback_enabled() -> bool:
+    """Keep the legacy in-memory adapter available only to isolated tests."""
+    return any(
+        os.getenv(name, "").strip().casefold() == "test"
+        for name in ("APP_ENV", "ENVIRONMENT")
+    )
+
+
+def _require_test_fallback(action: str) -> None:
+    if not _test_fallback_enabled():
+        raise RuntimeError(f"Persistent notification storage is required to {action}.")
 
 
 def _can_access_notification(notif, user_id):
@@ -57,7 +71,7 @@ def create_notification(
     link=None,
     client=None,
 ):
-    """Create a notification in Supabase, falling back to memory if needed."""
+    """Persist a notification; in-memory records are restricted to test processes."""
     record = {
         "id": str(uuid.uuid4()),
         "title": title,
@@ -81,6 +95,7 @@ def create_notification(
         except Exception as exc:
             logger.debug("Database notification insert failed: %s", exc)
 
+    _require_test_fallback("create a notification")
     _fallback_notifications.insert(0, record)
 
     if len(_fallback_notifications) > 500:
@@ -104,7 +119,7 @@ def list_notifications(
     limit=50,
     client=None,
 ):
-    """Retrieve notifications visible to the current user."""
+    """Retrieve notifications; never substitute process-local data in the app."""
     if client:
         try:
             query = client.table("notifications").select("*")
@@ -165,6 +180,7 @@ def list_notifications(
         except Exception as exc:
             logger.debug("Database notification list failed: %s", exc)
 
+    _require_test_fallback("list notifications")
     filtered = [
         notif for notif in _fallback_notifications
         if _can_access_notification(notif, user_id)
@@ -201,16 +217,14 @@ def mark_as_read(notification_id, user_id=None, client=None):
     if not user_id:
         return False
 
-    # Check local fallback notifications first.
-    for notif in _fallback_notifications:
-        if notif.get("id") == notification_id:
-            if not _can_access_notification(notif, user_id):
-                return False
-
-            _fallback_notification_reads.add(
-                (notification_id, user_id)
-            )
-            return True
+    # Process-local records are available only to the pytest-only adapter.
+    if _test_fallback_enabled():
+        for notif in _fallback_notifications:
+            if notif.get("id") == notification_id:
+                if not _can_access_notification(notif, user_id):
+                    return False
+                _fallback_notification_reads.add((notification_id, user_id))
+                return True
 
     # Check Supabase only if the notification is not in local storage.
     if client:
@@ -244,9 +258,13 @@ def mark_as_read(notification_id, user_id=None, client=None):
             return True
 
         except Exception as exc:
+            if not _test_fallback_enabled():
+                raise RuntimeError("Persistent notification read state is unavailable.") from exc
             logger.debug("Database notification mark-read failed: %s", exc)
 
-    return False
+    if _test_fallback_enabled():
+        return False
+    raise RuntimeError("Persistent notification storage is required to update read state.")
 
 
 def mark_all_as_read(user_id=None, client=None):
@@ -307,7 +325,11 @@ def mark_all_as_read(user_id=None, client=None):
             return len(new_records)
 
         except Exception as exc:
+            if not _test_fallback_enabled():
+                raise RuntimeError("Persistent notification read state is unavailable.") from exc
             logger.debug("Database mark-all-read failed: %s", exc)
+
+    _require_test_fallback("mark notifications as read")
 
     count = 0
 
@@ -336,7 +358,7 @@ def safe_notify(
     link=None,
     client=None,
 ):
-    """Prevent notification failures from interrupting core application work."""
+    """Keep optional notification failures from interrupting primary work."""
     try:
         create_notification(
             title=title,
@@ -347,4 +369,4 @@ def safe_notify(
             client=client,
         )
     except Exception as exc:
-        logger.warning("Safe notification bypassed exception: %s", exc)
+        logger.warning("Notification was not persisted (%s).", type(exc).__name__)

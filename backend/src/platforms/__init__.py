@@ -22,7 +22,6 @@ from src.platforms.models import (
     PlatformProfile,
 )
 from src.platforms.registry import (
-    PlatformPerformanceTracker,
     PlatformRegistry,
     build_default_platform_registry,
 )
@@ -40,7 +39,6 @@ __all__ = [
     "PlatformCapabilities",
     "PlatformCompliancePolicy",
     "PlatformPerformanceMetrics",
-    "PlatformPerformanceTracker",
     "PlatformProfile",
     "PlatformRegistry",
     "TruelancerAdapter",

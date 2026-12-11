@@ -39,6 +39,8 @@ test_data/*
 # Local audit snapshots
 /phase45_audit.txt
 /phase45_implementation_audit.txt
+/supabase-catalog-private.csv
+/supabase_catalog_private*.csv
 
 # Local backup files
 /backend/main.py.before-swagger-auth.bak

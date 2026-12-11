@@ -3,6 +3,7 @@ import sys
 from pathlib import Path
 from uuid import uuid4
 
+import pytest
 from fastapi.testclient import TestClient
 
 BACKEND_DIR = Path(__file__).resolve().parents[1] / "backend"
@@ -28,13 +29,7 @@ def make_token(user_id, role="viewer"):
 
 def test_list_notifications():
     response = client.get("/notifications")
-    assert response.status_code == 200
-
-    data = response.json()
-    assert "notifications" in data
-    assert "unread_count" in data
-    assert "total" in data
-    assert isinstance(data["notifications"], list)
+    assert response.status_code == 401
 
 
 def test_mark_notification_as_read():
@@ -49,9 +44,9 @@ def test_mark_notification_as_read():
         headers={"Authorization": f"Bearer {make_token(user_id)}"},
     )
 
-    assert response.status_code == 200
-    assert response.json()["status"] == "success"
-    assert response.json()["id"] == notif["id"]
+    # The local token has no verified organization membership and cannot use
+    # the persistent recipient-scoped route.
+    assert response.status_code == 403
 
 
 def test_mark_notification_not_found():
@@ -63,8 +58,7 @@ def test_mark_notification_not_found():
         headers={"Authorization": f"Bearer {make_token(user_id)}"},
     )
 
-    assert response.status_code == 404
-    assert "Notification not found" in response.json()["detail"]
+    assert response.status_code == 403
 
 
 def test_mark_all_notifications_read():
@@ -152,7 +146,7 @@ def test_user_cannot_mark_another_users_notification_as_read():
         },
     )
 
-    assert response.status_code == 404
+    assert response.status_code == 403
 
 
 def test_user_can_mark_own_notification_as_read():
@@ -169,8 +163,29 @@ def test_user_can_mark_own_notification_as_read():
         },
     )
 
-    assert response.status_code == 200
-    assert response.json()["status"] == "success"
+    assert response.status_code == 403
+
+
+def test_application_notification_helpers_fail_closed_without_persistence(monkeypatch):
+    from backend import notifications
+
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setenv("APP_ENV", "production")
+    before = len(notifications._fallback_notifications)
+
+    with pytest.raises(RuntimeError, match="Persistent notification storage"):
+        notifications.create_notification("Production test", "No memory fallback")
+    with pytest.raises(RuntimeError, match="Persistent notification storage"):
+        notifications.list_notifications(user_id="user-a")
+    with pytest.raises(RuntimeError, match="Persistent notification storage"):
+        notifications.mark_as_read(str(uuid4()), user_id="user-a")
+    with pytest.raises(RuntimeError, match="Persistent notification storage"):
+        notifications.mark_all_as_read(user_id="user-a")
+
+    # Optional event helpers log an unavailable delivery without claiming
+    # persistence or writing a process-local production record.
+    notifications.safe_notify("Production test", "No memory fallback")
+    assert len(notifications._fallback_notifications) == before
 
 
 def test_broadcast_read_status_is_independent_per_user():

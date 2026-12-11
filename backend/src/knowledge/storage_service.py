@@ -57,11 +57,17 @@ def _validate_path_part(value: str, field_name: str) -> str:
 
     if (
         not cleaned
+        or cleaned != value
         or cleaned in {".", ".."}
         or "/" in cleaned
         or "\\" in cleaned
     ):
         raise ValueError(f"Invalid {field_name}.")
+
+    if field_name == "filename":
+        lowered = cleaned.casefold()
+        if not (lowered.endswith(".pdf") or lowered.endswith(".docx")):
+            raise ValueError("Invalid filename.")
 
     return cleaned
 
@@ -139,7 +145,7 @@ class KnowledgeStorageService:
     def validate_storage_path(
         cls,
         storage_path: str,
-        organization_id: str | None = None,
+        organization_id: str,
     ) -> str:
         """
         Validate that a storage path is strictly organization-scoped with
@@ -170,12 +176,13 @@ class KnowledgeStorageService:
         ver_part = _validate_path_part(segments[2], "version ID")
         file_part = _validate_path_part(segments[3], "filename")
 
-        if organization_id is not None:
-            expected_org = _validate_path_part(organization_id, "organization ID")
-            if org_part != expected_org:
-                raise ValueError(
-                    "Storage path does not belong to the specified organization."
-                )
+        if not isinstance(organization_id, str):
+            raise ValueError("Organization ID is required.")
+        expected_org = _validate_path_part(organization_id, "organization ID")
+        if org_part != expected_org:
+            raise ValueError(
+                "Storage path does not belong to the specified organization."
+            )
 
         return f"{org_part}/{doc_part}/{ver_part}/{file_part}"
 
@@ -187,7 +194,7 @@ class KnowledgeStorageService:
         storage_path: str,
         file_bytes: bytes,
         content_type: str,
-        organization_id: str | None = None,
+        organization_id: str,
     ) -> Any:
         """
         Upload a new immutable document version.
@@ -244,7 +251,7 @@ class KnowledgeStorageService:
     def download_document(
         self,
         storage_path: str,
-        organization_id: str | None = None,
+        organization_id: str,
     ) -> bytes:
         """Download a document version through the backend."""
         validated_path = self.validate_storage_path(
@@ -276,7 +283,7 @@ class KnowledgeStorageService:
     def delete_document(
         self,
         storage_path: str,
-        organization_id: str | None = None,
+        organization_id: str,
     ) -> Any:
         """Delete one document version object after backend authorization."""
         validated_path = self.validate_storage_path(

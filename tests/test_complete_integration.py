@@ -188,43 +188,15 @@ def test_end_to_end_search_filter_and_export_flow(monkeypatch):
         assert "React Dashboard with FastAPI" in sheet
 
 
-def test_end_to_end_notifications_flow():
-    """Verify notification lifecycle: admin creation, listing, mark read, and mark all read."""
+def test_legacy_notification_routes_require_trusted_organization_context():
+    """Legacy app JWTs cannot access tenant-scoped persistent notifications."""
     admin_login_res = client.post("/auth/login", json={
         "email": "admin@scrapescout.com",
         "password": "Admin@123",
     })
     admin_token = admin_login_res.json()["access_token"]
 
-    # 1. Admin creates a system notification
-    create_res = client.post(
-        "/notifications",
-        headers={"Authorization": f"Bearer {admin_token}"},
-        json={
-            "title": "System Lead Discovered",
-            "message": "A high-priority freelance lead was discovered.",
-            "type": "high_priority",
-        },
-    )
-    assert create_res.status_code == 201
-    notif_id = create_res.json()["id"]
-
-    # 2. List notifications
     list_res = client.get("/notifications", headers={"Authorization": f"Bearer {admin_token}"})
-    assert list_res.status_code == 200
-    data = list_res.json()
-    assert data["total"] >= 1
-    assert any(n["id"] == notif_id for n in data["notifications"])
-
-    # 3. Mark individual notification as read
-    read_res = client.patch(
-        f"/notifications/{notif_id}/read",
-        headers={"Authorization": f"Bearer {admin_token}"},
-    )
-    assert read_res.status_code == 200
-    assert read_res.json()["status"] == "success"
-
-    # 4. Mark all as read
+    assert list_res.status_code == 403
     read_all_res = client.post("/notifications/read-all", headers={"Authorization": f"Bearer {admin_token}"})
-    assert read_all_res.status_code == 200
-    assert read_all_res.json()["status"] == "success"
+    assert read_all_res.status_code == 403

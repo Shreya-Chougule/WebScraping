@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from src.extraction_schema import ExtractedProject
 
@@ -204,6 +204,11 @@ class DiscoveryResult:
     used_manual_fallback: bool = False
     skipped_invalid: int = 0
     skipped_duplicate_in_batch: int = 0
+    skipped_duplicate_existing: int = 0
+    records_examined: int = 0
+    skipped_invalid_record: int = 0
+    skipped_missing_url: int = 0
+    skipped_invalid_url: int = 0
     warnings: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -215,6 +220,11 @@ class DiscoveryResult:
             "records_found": len(self.projects),
             "skipped_invalid": self.skipped_invalid,
             "skipped_duplicate_in_batch": self.skipped_duplicate_in_batch,
+            "skipped_duplicate_existing": self.skipped_duplicate_existing,
+            "records_examined": self.records_examined,
+            "skipped_invalid_record": self.skipped_invalid_record,
+            "skipped_missing_url": self.skipped_missing_url,
+            "skipped_invalid_url": self.skipped_invalid_url,
             "warnings": list(self.warnings),
             "projects": [project.to_dict() for project in self.projects],
         }
@@ -233,15 +243,69 @@ class ManualOpportunityInput(BaseModel):
     deadline: Optional[str] = None
     technologies: list[str] = Field(default_factory=list)
     project_type: Optional[str] = None
-    client_name: Optional[str] = None
     location: Optional[str] = None
-    contact_info: Optional[str] = None
 
 
 class ManualIngestRequest(BaseModel):
     """Batch request for manual fallback ingestion on a platform."""
 
     opportunities: list[ManualOpportunityInput] = Field(min_length=1)
+
+
+class AutomatedDiscoveryRequest(BaseModel):
+    """Bounded request for a platform's fixed, approved discovery API."""
+
+    query: str = Field(default="software developer", min_length=2, max_length=120)
+    max_pages: int = Field(default=1, ge=1, le=3)
+
+
+class ManualIntakeLinkRequest(BaseModel):
+    """Admin decision to link private intake to an existing canonical project."""
+
+    model_config = ConfigDict(extra="forbid")
+    canonical_project_id: str = Field(
+        pattern=r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    )
+    idempotency_key: str = Field(min_length=8, max_length=128)
+
+
+class QualificationConfigRequest(BaseModel):
+    """Version-checked organization configuration; there are no active defaults."""
+
+    model_config = ConfigDict(extra="forbid")
+    expected_version: int = Field(ge=0)
+    mandatory_eligibility_rules: dict[str, Any]
+    commercial_scoring_weights: dict[str, Any]
+    enabled: bool
+    idempotency_key: str = Field(min_length=8, max_length=128)
+
+
+class OpportunityQualificationRequest(BaseModel):
+    """Idempotent request to evaluate a linked organization opportunity."""
+
+    model_config = ConfigDict(extra="forbid")
+    idempotency_key: str = Field(min_length=8, max_length=128)
+
+
+class QualificationCriterionEvidence(BaseModel):
+    """A documented human score for one previously unknown criterion."""
+
+    model_config = ConfigDict(extra="forbid")
+    score: int = Field(ge=0, le=100, strict=True)
+    rationale: str = Field(min_length=20, max_length=1000)
+    source_type: Literal[
+        "source_listing", "approved_knowledge", "platform_profile", "client_history",
+        "market_research", "scope_review", "commercial_review", "manual_analysis",
+    ]
+    source_reference: str = Field(min_length=3, max_length=300)
+
+
+class QualificationEvidenceRequest(BaseModel):
+    """Admin evidence completion; reviewer identity is always server-derived."""
+
+    model_config = ConfigDict(extra="forbid")
+    idempotency_key: str = Field(min_length=8, max_length=128)
+    criteria: dict[str, QualificationCriterionEvidence] = Field(min_length=1, max_length=7)
 
 
 class OutcomeEventRequest(BaseModel):
@@ -258,3 +322,4 @@ class OutcomeEventRequest(BaseModel):
         "run_failed",
     ]
     count: int = Field(default=1, ge=1, le=10000)
+    idempotency_key: str = Field(min_length=1, max_length=128)

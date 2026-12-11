@@ -132,7 +132,7 @@ def test_build_storage_path_rejects_unsafe_segments(bad_segment):
 )
 def test_validate_storage_path_rejects_malformed_or_traversal_paths(bad_path):
     with pytest.raises(ValueError):
-        KnowledgeStorageService.validate_storage_path(bad_path)
+        KnowledgeStorageService.validate_storage_path(bad_path, organization_id="org-1")
 
 
 def test_validate_storage_path_enforces_organization_scope_when_provided():
@@ -145,6 +145,57 @@ def test_validate_storage_path_enforces_organization_scope_when_provided():
 
     with pytest.raises(ValueError, match="organization"):
         KnowledgeStorageService.validate_storage_path(path, organization_id="org-beta")
+
+
+def test_validate_storage_path_requires_verified_organization():
+    with pytest.raises(ValueError, match="Organization ID"):
+        KnowledgeStorageService.validate_storage_path(
+            "org-1/doc-1/v1/profile.pdf",
+            organization_id=None,
+        )
+
+
+@pytest.mark.parametrize(
+    "filename",
+    ["profile.txt", "profile.exe", "../profile.pdf", "profile.pdf/extra", "profile pdf.pdf "],
+)
+def test_build_and_validate_storage_path_reject_malformed_filename(filename):
+    with pytest.raises(ValueError):
+        KnowledgeStorageService.build_storage_path(
+            "org-1",
+            "doc-1",
+            "v1",
+            filename,
+        )
+
+
+def test_operations_reject_missing_organization_context():
+    client, bucket = make_mock_supabase()
+    service = KnowledgeStorageService(client)
+
+    with pytest.raises(ValueError, match="Organization ID"):
+        service.upload_document(
+            "org-1/doc-1/v1/profile.pdf",
+            b"%PDF-1.4",
+            PDF_CONTENT_TYPE,
+            organization_id=None,
+        )
+
+    with pytest.raises(ValueError, match="Organization ID"):
+        service.download_document(
+            "org-1/doc-1/v1/profile.pdf",
+            organization_id=None,
+        )
+
+    with pytest.raises(ValueError, match="Organization ID"):
+        service.delete_document(
+            "org-1/doc-1/v1/profile.pdf",
+            organization_id=None,
+        )
+
+    bucket.upload.assert_not_called()
+    bucket.download.assert_not_called()
+    bucket.remove.assert_not_called()
 
 
 # ============================================================
@@ -192,8 +243,8 @@ def test_upload_new_version_uses_distinct_immutable_path():
 
     assert path_v1 != path_v2
 
-    service.upload_document(path_v1, b"PK\x03\x04v1", DOCX_CONTENT_TYPE)
-    service.upload_document(path_v2, b"PK\x03\x04v2", DOCX_CONTENT_TYPE)
+    service.upload_document(path_v1, b"PK\x03\x04v1", DOCX_CONTENT_TYPE, organization_id="org-1")
+    service.upload_document(path_v2, b"PK\x03\x04v2", DOCX_CONTENT_TYPE, organization_id="org-1")
 
     assert bucket.upload.call_count == 2
     for call in bucket.upload.call_args_list:
@@ -209,7 +260,7 @@ def test_upload_raises_version_exists_error_on_duplicate_exception():
     storage_path = service.build_storage_path("org-1", "doc-1", "v1", "profile.pdf")
 
     with pytest.raises(DocumentVersionExistsError, match="already exists"):
-        service.upload_document(storage_path, b"%PDF-1.4 data", PDF_CONTENT_TYPE)
+        service.upload_document(storage_path, b"%PDF-1.4 data", PDF_CONTENT_TYPE, organization_id="org-1")
 
 
 def test_upload_raises_version_exists_error_on_error_dict_response():
@@ -223,7 +274,7 @@ def test_upload_raises_version_exists_error_on_error_dict_response():
     storage_path = service.build_storage_path("org-1", "doc-1", "v1", "profile.pdf")
 
     with pytest.raises(DocumentVersionExistsError):
-        service.upload_document(storage_path, b"%PDF-1.4 data", PDF_CONTENT_TYPE)
+        service.upload_document(storage_path, b"%PDF-1.4 data", PDF_CONTENT_TYPE, organization_id="org-1")
 
 
 def test_upload_validates_inputs_before_calling_storage():
@@ -232,13 +283,13 @@ def test_upload_validates_inputs_before_calling_storage():
     valid_path = "org-1/doc-1/v1/profile.pdf"
 
     with pytest.raises(ValueError, match="empty"):
-        service.upload_document(valid_path, b"", PDF_CONTENT_TYPE)
+        service.upload_document(valid_path, b"", PDF_CONTENT_TYPE, organization_id="org-1")
 
     with pytest.raises(ValueError, match="empty"):
-        service.upload_document(valid_path, "not-bytes", PDF_CONTENT_TYPE)  # type: ignore[arg-type]
+        service.upload_document(valid_path, "not-bytes", PDF_CONTENT_TYPE, organization_id="org-1")  # type: ignore[arg-type]
 
     with pytest.raises(ValueError, match="Content type"):
-        service.upload_document(valid_path, b"%PDF-1.4", "   ")
+        service.upload_document(valid_path, b"%PDF-1.4", "   ", organization_id="org-1")
 
     with pytest.raises(ValueError, match="organization"):
         service.upload_document(
@@ -249,7 +300,7 @@ def test_upload_validates_inputs_before_calling_storage():
         )
 
     with pytest.raises(ValueError, match="Invalid organization ID"):
-        service.upload_document("../escape/v1/file.pdf", b"%PDF-1.4", PDF_CONTENT_TYPE)
+        service.upload_document("../escape/v1/file.pdf", b"%PDF-1.4", PDF_CONTENT_TYPE, organization_id="org-1")
 
     bucket.upload.assert_not_called()
 
@@ -267,6 +318,7 @@ def test_upload_sanitizes_unexpected_error_and_does_not_leak_credentials():
             "org-1/doc-1/v1/profile.pdf",
             b"%PDF-1.4 data",
             PDF_CONTENT_TYPE,
+            organization_id="org-1",
         )
 
     assert secret_token not in str(exc_info.value)
@@ -299,7 +351,7 @@ def test_download_rejects_invalid_or_cross_org_path():
     service = KnowledgeStorageService(client)
 
     with pytest.raises(ValueError):
-        service.download_document("org-1/doc-1/file.pdf")
+        service.download_document("org-1/doc-1/file.pdf", organization_id="org-1")
 
     with pytest.raises(ValueError, match="organization"):
         service.download_document(
@@ -316,7 +368,7 @@ def test_download_raises_storage_error_for_non_bytes_response():
     service = KnowledgeStorageService(client)
 
     with pytest.raises(KnowledgeStorageError, match="invalid document"):
-        service.download_document("org-1/doc-1/v1/profile.pdf")
+        service.download_document("org-1/doc-1/v1/profile.pdf", organization_id="org-1")
 
 
 def test_download_raises_not_found_error_on_404():
@@ -325,7 +377,7 @@ def test_download_raises_not_found_error_on_404():
     service = KnowledgeStorageService(client)
 
     with pytest.raises(DocumentNotFoundError, match="not found"):
-        service.download_document("org-1/doc-1/v1/missing.pdf")
+        service.download_document("org-1/doc-1/v1/missing.pdf", organization_id="org-1")
 
 
 def test_download_sanitizes_unexpected_errors():
@@ -335,7 +387,7 @@ def test_download_sanitizes_unexpected_errors():
     service = KnowledgeStorageService(client)
 
     with pytest.raises(KnowledgeStorageError) as exc_info:
-        service.download_document("org-1/doc-1/v1/profile.pdf")
+        service.download_document("org-1/doc-1/v1/profile.pdf", organization_id="org-1")
 
     assert secret_token not in str(exc_info.value)
     assert "Could not download the document." in str(exc_info.value)
@@ -366,7 +418,7 @@ def test_delete_rejects_invalid_or_cross_org_path():
     service = KnowledgeStorageService(client)
 
     with pytest.raises(ValueError):
-        service.delete_document("../other/doc/v1/profile.pdf")
+        service.delete_document("../other/doc/v1/profile.pdf", organization_id="org-1")
 
     with pytest.raises(ValueError, match="organization"):
         service.delete_document(
@@ -384,7 +436,7 @@ def test_delete_raises_sanitized_error_on_failure_or_error_dict():
     service = KnowledgeStorageService(client)
 
     with pytest.raises(KnowledgeStorageError) as exc_info:
-        service.delete_document("org-1/doc-1/v1/profile.pdf")
+        service.delete_document("org-1/doc-1/v1/profile.pdf", organization_id="org-1")
 
     assert secret_token not in str(exc_info.value)
     assert "Could not delete the document." in str(exc_info.value)
@@ -393,4 +445,4 @@ def test_delete_raises_sanitized_error_on_failure_or_error_dict():
     bucket.remove.return_value = {"error": "Permission denied"}
 
     with pytest.raises(KnowledgeStorageError, match="Could not delete"):
-        service.delete_document("org-1/doc-1/v1/profile.pdf")
+        service.delete_document("org-1/doc-1/v1/profile.pdf", organization_id="org-1")

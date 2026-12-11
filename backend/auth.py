@@ -7,9 +7,12 @@ import logging
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 from dataclasses import dataclass
+from urllib.parse import urlparse
 
 import jwt
 from fastapi import Depends, Header, HTTPException, status
+from backend.supabase_jwt import SupabaseTokenError, validate_supabase_access_token
+from backend.organization_membership import resolve_membership_context
 
 logger = logging.getLogger("scrapescout.auth")
 
@@ -19,21 +22,87 @@ DEFAULT_ACCESS_TOKEN_EXPIRE_HOURS = 24
 
 
 def get_environment() -> str:
-    """Return the normalized application environment."""
-    return os.getenv(
-        "ENVIRONMENT",
-        os.getenv("APP_ENV", "development"),
-    ).strip().lower()
+    """Resolve a consistent, explicitly configured application environment."""
+    environment = os.getenv("ENVIRONMENT", "").strip().lower()
+    app_environment = os.getenv("APP_ENV", "").strip().lower()
+    aliases = {"prod": "production", "dev": "development"}
+    environment = aliases.get(environment, environment)
+    app_environment = aliases.get(app_environment, app_environment)
+
+    if environment and app_environment and environment != app_environment:
+        raise RuntimeError("ENVIRONMENT and APP_ENV settings conflict.")
+    resolved = environment or app_environment
+    if resolved not in {"development", "test", "staging", "production"}:
+        raise RuntimeError("A valid ENVIRONMENT or APP_ENV setting is required.")
+    return resolved
 
 
 def is_production() -> bool:
     """Return True when running in a production environment."""
-    return get_environment() in ("production", "prod")
+    return get_environment() == "production"
 
 
 def local_auth_enabled() -> bool:
-    """Allow in-memory demo accounts only outside production."""
-    return not is_production()
+    """Allow local accounts only in explicit development/test legacy mode."""
+    return get_environment() in {"development", "test"} and get_auth_mode() == "legacy"
+
+
+def get_auth_mode() -> str:
+    """Validate the configured authentication mode without permissive fallback."""
+    environment = get_environment()
+    mode = os.getenv("AUTH_MODE", "").strip().lower()
+    if mode not in {"legacy", "supabase"}:
+        raise RuntimeError("AUTH_MODE must be explicitly set to legacy or supabase.")
+    if environment in {"production", "staging"} and mode != "supabase":
+        raise RuntimeError("Staging and production require AUTH_MODE=supabase.")
+    if mode == "legacy" and environment not in {"development", "test"}:
+        raise RuntimeError("Legacy authentication is limited to development and tests.")
+    auth_required = os.getenv("AUTH_REQUIRED", "").strip().lower()
+    if auth_required and auth_required not in {"true", "false"}:
+        raise RuntimeError("AUTH_REQUIRED must be true or false when configured.")
+    allow_guest_auth = os.getenv("ALLOW_GUEST_AUTH", "false").strip().lower()
+    if allow_guest_auth not in {"true", "false"}:
+        raise RuntimeError("ALLOW_GUEST_AUTH must be true or false when configured.")
+    if environment == "production":
+        if auth_required != "true":
+            raise RuntimeError("Production requires AUTH_REQUIRED=true.")
+        if allow_guest_auth == "true":
+            raise RuntimeError("Guest authentication is forbidden in production.")
+        if not os.getenv("SUPABASE_ANON_KEY", "").strip():
+            raise RuntimeError("Production requires SUPABASE_ANON_KEY for Auth requests.")
+        frontend_origins = [
+            origin.strip()
+            for origin in os.getenv("FRONTEND_ORIGINS", "").split(",")
+            if origin.strip()
+        ]
+        if not frontend_origins or any(
+            urlparse(origin).scheme != "https"
+            or not urlparse(origin).netloc
+            or urlparse(origin).path not in {"", "/"}
+            or urlparse(origin).query
+            or urlparse(origin).fragment
+            for origin in frontend_origins
+        ):
+            raise RuntimeError("Production requires HTTPS FRONTEND_ORIGINS entries.")
+    return mode
+
+
+def validate_auth_configuration() -> None:
+    """Fail application startup when authentication settings are unsafe."""
+    get_auth_mode()
+
+
+def guest_auth_enabled() -> bool:
+    """Guest mode requires an explicit non-production opt-in."""
+    try:
+        return (
+            get_environment() in {"development", "test"}
+            and get_auth_mode() == "legacy"
+            and os.getenv("ALLOW_GUEST_AUTH", "false").strip().lower() == "true"
+            and os.getenv("AUTH_REQUIRED", "false").strip().lower() != "true"
+        )
+    except RuntimeError:
+        return False
 
 
 def get_jwt_secret() -> str:
@@ -82,10 +151,28 @@ class CurrentUser:
     email: str
     role: str = "viewer"
     full_name: Optional[str] = None
+    organization_id: Optional[str] = None
+    membership_id: Optional[str] = None
+    team_ids: tuple[str, ...] = ()
+    member_team_ids: tuple[str, ...] = ()
+    organization_team_ids: tuple[str, ...] = ()
 
     @property
     def is_admin(self) -> bool:
         return self.role == "admin"
+
+
+_membership_client = None
+
+
+def configure_membership_client(client) -> None:
+    """Provide the privileged DB client used only for membership resolution."""
+    global _membership_client
+    _membership_client = client
+
+
+def supabase_tokens_enabled() -> bool:
+    return get_auth_mode() == "supabase"
 
 
 # ============================================================
@@ -214,6 +301,8 @@ def create_access_token(
     expires_delta: Optional[timedelta] = None,
 ) -> str:
     """Generate a signed backend JWT access token."""
+    if supabase_tokens_enabled():
+        raise RuntimeError("Custom HS256 token issuance is disabled in Supabase mode.")
     to_encode = data.copy()
 
     now = datetime.now(timezone.utc)
@@ -236,6 +325,12 @@ def create_access_token(
 
 def decode_access_token(token: str) -> dict:
     """Decode and validate a backend or supported Supabase JWT."""
+    if supabase_tokens_enabled():
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Custom HS256 tokens are not accepted in Supabase mode.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
     secrets_to_try = [get_jwt_secret()]
 
     supabase_secret = os.getenv("SUPABASE_JWT_SECRET")
@@ -289,13 +384,8 @@ def get_current_user(
     Authentication is mandatory in production, even if AUTH_REQUIRED
     has accidentally been omitted from the deployment configuration.
     """
-    auth_required = (
-        is_production()
-        or os.getenv("AUTH_REQUIRED", "false").strip().lower() == "true"
-    )
-
     if not authorization:
-        if auth_required:
+        if not guest_auth_enabled():
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Authentication required.",
@@ -324,6 +414,28 @@ def get_current_user(
             detail="Missing authentication token.",
             headers={"WWW-Authenticate": "Bearer"},
         )
+
+    if supabase_tokens_enabled():
+        try:
+            payload = validate_supabase_access_token(token)
+        except SupabaseTokenError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Could not validate credentials.",
+                headers={"WWW-Authenticate": "Bearer"},
+            ) from exc
+        subject = payload.get("sub")
+        if not isinstance(subject, str) or not subject.strip():
+            raise HTTPException(status_code=401, detail="Invalid token subject.")
+        if _membership_client is None:
+            raise HTTPException(
+                status_code=503,
+                detail="Organization membership authorization is unavailable.",
+            )
+        member = resolve_membership_context(_membership_client, subject)
+        if not isinstance(member.get("email"), str) or not member["email"].strip():
+            raise HTTPException(status_code=403, detail="User profile is incomplete.")
+        return CurrentUser(**member)
 
     payload = decode_access_token(token)
 

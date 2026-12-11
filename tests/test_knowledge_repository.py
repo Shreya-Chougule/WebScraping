@@ -48,6 +48,7 @@ class FakeTableQuery:
         self._filters: list[tuple[str, object]] = []
         self._order_col: str | None = None
         self._order_desc: bool = False
+        self._limit: int | None = None
 
     def select(self, *_args, **_kwargs):
         self._op = "select"
@@ -72,6 +73,10 @@ class FakeTableQuery:
         self._order_desc = desc
         return self
 
+    def limit(self, value: int):
+        self._limit = value
+        return self
+
     def _matches(self, row: dict) -> bool:
         return all(row.get(col) == val for col, val in self._filters)
 
@@ -84,7 +89,17 @@ class FakeTableQuery:
                 raise RuntimeError(
                     "duplicate key value violates unique constraint (23505)"
                 )
+            if self._table_name == DOCUMENTS_TABLE:
+                record.setdefault("status", DocumentStatus.ACTIVE.value)
+                record.setdefault("updated_at", record.get("created_at"))
             if self._table_name == VERSIONS_TABLE:
+                record.setdefault("processing_status", ProcessingStatus.PENDING.value)
+                record.setdefault("approval_status", ApprovalStatus.PENDING.value)
+                record.setdefault("extracted_data", None)
+                record.setdefault("processing_error", None)
+                record.setdefault("approved_by", None)
+                record.setdefault("approved_at", None)
+                record.setdefault("review_notes", None)
                 if any(
                     existing.get("document_id") == record.get("document_id")
                     and existing.get("version_number") == record.get("version_number")
@@ -115,6 +130,8 @@ class FakeTableQuery:
                     ),
                     reverse=self._order_desc,
                 )
+            if self._limit is not None:
+                matched = matched[:self._limit]
             return SimpleNamespace(data=matched)
 
         if self._op == "update":
@@ -215,6 +232,7 @@ class FakeRpcCall:
     def _exec_delete_unversioned_rpc(self) -> bool:
         org_id = self._params["p_organization_id"]
         doc_id = self._params["p_document_id"]
+        actor_id = self._params["p_actor_id"]
         docs = self._client.store[DOCUMENTS_TABLE]
         versions = self._client.store[VERSIONS_TABLE]
 
@@ -222,7 +240,9 @@ class FakeRpcCall:
             (
                 idx
                 for idx, d in enumerate(docs)
-                if d["id"] == doc_id and d["organization_id"] == org_id
+                if d["id"] == doc_id
+                and d["organization_id"] == org_id
+                and d["created_by"] == actor_id
             ),
             None,
         )
@@ -381,6 +401,9 @@ def test_create_retrieve_and_list_documents_by_organization():
     alpha_docs = repo.list_documents_by_organization("org-alpha")
     assert {d.id for d in alpha_docs} == {"doc-a1", "doc-a2"}
 
+    limited_docs = repo.list_documents_by_organization("org-alpha", limit=1)
+    assert len(limited_docs) == 1
+
     alpha_services = repo.list_documents_by_organization(
         "org-alpha", category="services"
     )
@@ -388,6 +411,9 @@ def test_create_retrieve_and_list_documents_by_organization():
 
     beta_docs = repo.list_documents_by_organization("org-beta")
     assert [d.id for d in beta_docs] == ["doc-b1"]
+
+    with pytest.raises(ValueError):
+        repo.list_documents_by_organization("org-alpha", limit=101)
 
 
 def test_create_document_rejects_org_mismatch_and_duplicate_id():
@@ -502,6 +528,42 @@ def test_create_version_rejected_for_missing_or_retired_parent_document():
 
     with pytest.raises(KnowledgeApprovalRuleError, match="retired"):
         repo.create_version("org-alpha", make_version("ver-1", "doc-1", "org-alpha", 1))
+
+
+def test_repository_inserts_cannot_set_document_retirement_or_version_review_state():
+    client = FakeSupabaseClient()
+    repo = KnowledgeRepository(client)
+
+    with pytest.raises(KnowledgeApprovalRuleError, match="start active"):
+        repo.create_document(
+            "org-alpha",
+            make_document("retired-at-insert", "org-alpha", status=DocumentStatus.RETIRED),
+        )
+
+    repo.create_document("org-alpha", make_document("doc-1", "org-alpha"))
+    document_payload = client.queries[-1][1]._payload
+    assert "status" not in document_payload
+    assert "updated_at" not in document_payload
+
+    repo.create_version("org-alpha", make_version("ver-1", "doc-1", "org-alpha", 1))
+    version_payload = client.queries[-1][1]._payload
+    assert "approval_status" not in version_payload
+    assert "approved_by" not in version_payload
+    assert "approved_at" not in version_payload
+    assert "processing_status" not in version_payload
+    assert "extracted_data" not in version_payload
+
+    with pytest.raises(KnowledgeApprovalRuleError, match="pending processing"):
+        repo.create_version(
+            "org-alpha",
+            make_version(
+                "ver-completed",
+                "doc-1",
+                "org-alpha",
+                2,
+                processing_status=ProcessingStatus.COMPLETED,
+            ),
+        )
 
 
 def test_record_processing_result_respects_immutability():
@@ -622,9 +684,13 @@ def test_cannot_approve_pending_processing_failed_or_retired_versions():
             "doc-retired",
             "org-alpha",
             1,
-            processing_status=ProcessingStatus.COMPLETED,
-            extracted_data={"text": "Old content"},
         ),
+    )
+    repo.record_processing_result(
+        "org-alpha",
+        "ver-ret",
+        ProcessingStatus.COMPLETED,
+        extracted_data={"text": "Old content"},
     )
     repo.retire_document("org-alpha", "doc-retired")
     with pytest.raises(KnowledgeApprovalRuleError, match="retired"):
@@ -830,18 +896,33 @@ def test_delete_document_if_unversioned_is_atomic_and_respects_org_and_versions(
     repo.create_document("org-beta", make_document("doc-beta-empty", "org-beta"))
 
     # Cross-org cleanup must NOT delete org-alpha's document
-    assert repo.delete_document_if_unversioned("org-beta", "doc-empty") is False
+    assert repo.delete_document_if_unversioned(
+        "org-beta", "doc-empty", "user-1"
+    ) is False
+    assert repo.get_document("org-alpha", "doc-empty") is not None
+
+    assert repo.delete_document_if_unversioned(
+        "org-alpha", "doc-empty", "other-user"
+    ) is False
     assert repo.get_document("org-alpha", "doc-empty") is not None
 
     # Versioned document must NOT be deleted
-    assert repo.delete_document_if_unversioned("org-alpha", "doc-versioned") is False
+    assert repo.delete_document_if_unversioned(
+        "org-alpha", "doc-versioned", "user-1"
+    ) is False
     assert repo.get_document("org-alpha", "doc-versioned") is not None
 
     # Unversioned document in the owning org IS atomically deleted via RPC
-    assert repo.delete_document_if_unversioned("org-alpha", "doc-empty") is True
+    assert repo.delete_document_if_unversioned(
+        "org-alpha", "doc-empty", "user-1"
+    ) is True
     assert client.rpc_calls[-1] == (
         DELETE_UNVERSIONED_DOCUMENT_RPC,
-        {"p_organization_id": "org-alpha", "p_document_id": "doc-empty"},
+        {
+            "p_organization_id": "org-alpha",
+            "p_document_id": "doc-empty",
+            "p_actor_id": "user-1",
+        },
     )
     assert repo.get_document("org-alpha", "doc-empty") is None
 
@@ -860,7 +941,7 @@ def test_delete_document_if_unversioned_sanitizes_rpc_errors():
 
     repo = KnowledgeRepository(mock_client)
     with pytest.raises(KnowledgeRepositoryError) as exc_info:
-        repo.delete_document_if_unversioned("org-alpha", "doc-1")
+        repo.delete_document_if_unversioned("org-alpha", "doc-1", "user-1")
 
     assert secret not in str(exc_info.value)
     assert "Could not clean up the unversioned knowledge document." in str(exc_info.value)
@@ -880,6 +961,8 @@ def test_proposed_sql_and_storage_policy_files_meet_security_safeguards():
     storage_sql = (proposals_dir / "storage_company_knowledge_policies.sql").read_text(
         encoding="utf-8"
     )
+    normalized_migration_sql = " ".join(migration_sql.lower().split())
+    normalized_storage_sql = " ".join(storage_sql.lower().split())
 
     # All three tables + non-redundant unique constraints + matching composite FKs
     assert "public.knowledge_documents" in migration_sql
@@ -896,10 +979,40 @@ def test_proposed_sql_and_storage_policy_files_meet_security_safeguards():
     assert "public.review_knowledge_document_version" in migration_sql
     assert "public.delete_knowledge_document_if_unversioned" in migration_sql
     assert "SET search_path = ''" in migration_sql
+    assert migration_sql.count("SECURITY DEFINER") == 2
+    assert "CREATE OR REPLACE FUNCTION" not in migration_sql
+    assert "CREATE TABLE IF NOT EXISTS public.knowledge_" not in migration_sql
+    assert "knowledge_object_name_collision" in migration_sql
+    assert "least-privileged" in migration_sql
     assert "REVOKE ALL ON FUNCTION public.review_knowledge_document_version" in migration_sql
     assert "GRANT EXECUTE ON FUNCTION public.review_knowledge_document_version" in migration_sql
     assert "TO service_role;" in migration_sql
     assert "AND v.approval_status = 'pending'" in migration_sql
+    assert "m.status = 'active'" in migration_sql
+    assert "m.role = 'admin'" in migration_sql
+    assert "d.created_by = p_actor_id" in migration_sql
+    assert "public.organization_memberships(organization_id, user_id)" in migration_sql
+    assert "GRANT UPDATE (processing_status, extracted_data, processing_error)" in migration_sql
+    assert "approval_status" not in migration_sql[
+        migration_sql.index("GRANT UPDATE (processing_status") :
+        migration_sql.index("ON TABLE public.knowledge_document_versions")
+    ]
+    assert "GRANT SELECT ON TABLE public.knowledge_review_events TO service_role" in migration_sql
+    assert "GRANT INSERT" not in migration_sql[
+        migration_sql.index("public.knowledge_review_events TO service_role;") :
+        migration_sql.index("CREATE FUNCTION public.prevent_knowledge_review_event_mutation")
+    ]
+    assert "UUID, UUID, UUID\n) TO service_role;" in migration_sql
+    assert "knowledge_membership_composite_key_required" in migration_sql
+    assert "GRANT INSERT" in migration_sql
+    assert "approval_status" not in normalized_migration_sql[
+        normalized_migration_sql.index(
+            "grant insert ( id, document_id, organization_id, version_number"
+        ) :
+        normalized_migration_sql.index(
+            ") on table public.knowledge_document_versions to service_role"
+        )
+    ]
 
     # Private Storage bucket & service_role-only immutable policies (no UPDATE policy)
     assert "'company-knowledge'" in storage_sql
@@ -908,3 +1021,10 @@ def test_proposed_sql_and_storage_policy_files_meet_security_safeguards():
     assert "TO service_role" in storage_sql
     assert "TO anon" not in storage_sql
     assert "TO authenticated" not in storage_sql
+    assert "ON CONFLICT (id) DO NOTHING" in storage_sql
+    assert "on conflict (id) do update" not in normalized_storage_sql
+    assert "company_knowledge_policy_name_collision" in normalized_storage_sql
+    assert "DROP POLICY" not in normalized_storage_sql
+    assert normalized_storage_sql.count(
+        "split_part(name, '/', 4) = trim(split_part(name, '/', 4))"
+    ) == 3

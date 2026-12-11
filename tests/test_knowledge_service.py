@@ -66,6 +66,7 @@ class FakeTableQuery:
         self._filters: list[tuple[str, object]] = []
         self._order_col: str | None = None
         self._order_desc: bool = False
+        self._limit: int | None = None
 
     def select(self, *_args, **_kwargs):
         self._op = "select"
@@ -90,6 +91,10 @@ class FakeTableQuery:
         self._order_desc = desc
         return self
 
+    def limit(self, value: int):
+        self._limit = value
+        return self
+
     def _matches(self, row: dict) -> bool:
         return all(row.get(col) == val for col, val in self._filters)
 
@@ -100,6 +105,17 @@ class FakeTableQuery:
             record = deepcopy(self._payload)
             if any(existing.get("id") == record.get("id") for existing in rows):
                 raise RuntimeError("duplicate key value violates unique constraint (23505)")
+            if self._table_name == DOCUMENTS_TABLE:
+                record.setdefault("status", DocumentStatus.ACTIVE.value)
+                record.setdefault("updated_at", record.get("created_at"))
+            if self._table_name == VERSIONS_TABLE:
+                record.setdefault("processing_status", ProcessingStatus.PENDING.value)
+                record.setdefault("approval_status", ApprovalStatus.PENDING.value)
+                record.setdefault("extracted_data", None)
+                record.setdefault("processing_error", None)
+                record.setdefault("approved_by", None)
+                record.setdefault("approved_at", None)
+                record.setdefault("review_notes", None)
             rows.append(record)
             return SimpleNamespace(data=[deepcopy(record)])
 
@@ -113,6 +129,8 @@ class FakeTableQuery:
                     ),
                     reverse=self._order_desc,
                 )
+            if self._limit is not None:
+                matched = matched[:self._limit]
             return SimpleNamespace(data=matched)
 
         if self._op == "update":
@@ -239,6 +257,7 @@ class FakeRpcCall:
     def _exec_delete_unversioned_rpc(self) -> bool:
         org_id = self._params["p_organization_id"]
         doc_id = self._params["p_document_id"]
+        actor_id = self._params["p_actor_id"]
         docs = self._client.store[DOCUMENTS_TABLE]
         versions = self._client.store[VERSIONS_TABLE]
 
@@ -246,7 +265,9 @@ class FakeRpcCall:
             (
                 idx
                 for idx, d in enumerate(docs)
-                if d["id"] == doc_id and d["organization_id"] == org_id
+                if d["id"] == doc_id
+                and d["organization_id"] == org_id
+                and d["created_by"] == actor_id
             ),
             None,
         )
@@ -926,7 +947,12 @@ def test_only_admin_can_approve_reject_or_retire_and_approved_knowledge_is_stric
     )
 
     # Non-admin roles cannot approve, reject, or retire
-    for non_admin_role in (UserRole.EMPLOYEE, UserRole.TEAM_MANAGER, "viewer", "unknown"):
+    for non_admin_role in (
+        UserRole.EMPLOYEE,
+        UserRole.TEAM_MANAGER,
+        UserRole.VIEWER,
+        "unknown",
+    ):
         with pytest.raises(KnowledgeAuthorizationError):
             service.approve_version(
                 organization_id="org-trident",

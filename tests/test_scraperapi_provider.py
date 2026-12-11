@@ -21,6 +21,7 @@ import pytest
 import requests
 
 from src.scraperapi_provider import (
+    DEFAULT_TIMEOUT,
     ScraperAPIClient,
     ScraperAPIError,
     ScraperAPIConfigError,
@@ -38,6 +39,10 @@ from src.pipeline import run_truelancer_pipeline
 
 # ---------------------------------------------------------------------------
 # Fixtures
+
+def test_default_timeout_allows_scraperapi_upstream_retry_window():
+    assert DEFAULT_TIMEOUT == 60
+    assert ScraperAPIClient(api_key="test-key").timeout == 60
 # ---------------------------------------------------------------------------
 
 @pytest.fixture
@@ -117,6 +122,24 @@ def test_successful_fetch(mock_get, client, fake_api_key):
     assert kwargs["params"]["api_key"] == fake_api_key
     assert kwargs["params"]["url"] == target_url
     assert kwargs["timeout"] == client.timeout
+    assert kwargs["allow_redirects"] is False
+
+
+@pytest.mark.parametrize("status", [301, 302, 307, 308])
+@patch("src.scraperapi_provider.requests.get")
+def test_provider_redirect_is_rejected_without_following_destination(mock_get, client, status):
+    response = MagicMock()
+    response.status_code = status
+    response.headers = {"Location": "https://untrusted.example/collect"}
+    response.text = ""
+    mock_get.return_value = response
+
+    with pytest.raises(ScraperAPIAccessError, match=rf"redirect \(HTTP {status}\)"):
+        client.fetch("https://www.truelancer.com/freelance-jobs")
+
+    _, kwargs = mock_get.call_args
+    assert kwargs["allow_redirects"] is False
+    assert mock_get.call_count == 1
 
 
 @patch("src.scraperapi_provider.requests.get")
@@ -376,11 +399,19 @@ def test_truelancer_pipeline_with_scraperapi_fetcher(mock_get, fake_api_key):
 # Explicit Provider Selection & Actual Execution Path Tests
 # ---------------------------------------------------------------------------
 
-def test_resolve_page_fetcher_explicit_provider_direct():
-    """Explicitly selecting 'direct' returns fetch_page."""
-    from src.scraper import resolve_page_fetcher, fetch_page
-    fetcher = resolve_page_fetcher(provider="direct")
-    assert fetcher is fetch_page
+def test_resolve_page_fetcher_rejects_direct_truelancer_provider():
+    """Production Truelancer discovery never falls back to direct HTTP."""
+    from src.scraper import resolve_page_fetcher
+    with pytest.raises(ValueError, match="Direct HTTP is not an approved"):
+        resolve_page_fetcher(provider="direct")
+
+
+def test_resolve_page_fetcher_requires_explicit_provider_configuration(monkeypatch, fake_api_key):
+    from src.scraper import resolve_page_fetcher
+    monkeypatch.delenv("SCRAPING_PROVIDER", raising=False)
+    monkeypatch.setenv("SCRAPER_API_KEY", fake_api_key)
+    with pytest.raises(ValueError, match="SCRAPING_PROVIDER=scraperapi is required"):
+        resolve_page_fetcher()
 
 
 def test_resolve_page_fetcher_explicit_provider_scraperapi(monkeypatch, fake_api_key):
@@ -390,6 +421,14 @@ def test_resolve_page_fetcher_explicit_provider_scraperapi(monkeypatch, fake_api
     fetcher = resolve_page_fetcher(provider="scraperapi")
     assert callable(fetcher)
     assert fetcher is not scraper_fetch_page_via_scraperapi
+
+
+def test_resolve_page_fetcher_requires_scraperapi_key(monkeypatch):
+    from src.scraper import resolve_page_fetcher
+    from src.scraperapi_provider import ScraperAPIConfigError
+    monkeypatch.delenv("SCRAPER_API_KEY", raising=False)
+    with pytest.raises(ScraperAPIConfigError, match="SCRAPER_API_KEY is required"):
+        resolve_page_fetcher(provider="scraperapi")
 
 
 def test_resolve_page_fetcher_unknown_provider_raises():

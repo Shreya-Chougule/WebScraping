@@ -458,6 +458,7 @@ class KnowledgeBaseService:
                 self._repository.delete_document_if_unversioned(
                     organization_id=document.organization_id,
                     document_id=document.id,
+                    actor_id=actor_id,
                 )
             except KnowledgeRepositoryError:
                 pass
@@ -542,6 +543,7 @@ class KnowledgeBaseService:
         status: DocumentStatus | None = None,
         category: str | None = None,
         include_retired: bool = False,
+        limit: int | None = None,
     ) -> list[KnowledgeDocument]:
         org_id = _require_non_empty(organization_id, "organization_id")
         return self._repository.list_documents_by_organization(
@@ -549,6 +551,7 @@ class KnowledgeBaseService:
             status=status,
             category=category,
             include_retired=include_retired,
+            limit=limit,
         )
 
     def get_version_history(

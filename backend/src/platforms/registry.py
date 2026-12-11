@@ -9,6 +9,7 @@ Implements the requirements in README/plan.md §6.1:
   proposals submitted, negotiations, won deals) and practical capabilities.
 """
 
+from collections.abc import Iterable
 from typing import Optional
 
 from src.platforms.base import BasePlatformAdapter, ManualFallbackAdapter
@@ -21,6 +22,7 @@ from src.platforms.models import (
     PlatformProfile,
 )
 from src.platforms.truelancer_adapter import TruelancerAdapter
+from src.platforms.himalayas_adapter import HimalayasAdapter
 
 
 def _build_planned_manual_profiles() -> list[PlatformProfile]:
@@ -169,86 +171,12 @@ def _build_planned_manual_profiles() -> list[PlatformProfile]:
     ]
 
 
-class PlatformPerformanceTracker:
-    """Tracks business outcomes per platform and ranks platforms dynamically."""
-
-    EVENT_FIELD_MAP = {
-        "opportunity_discovered": "opportunities_discovered",
-        "qualified_opportunity": "qualified_opportunities",
-        "client_reply": "client_replies",
-        "proposal_submitted": "proposals_submitted",
-        "successful_negotiation": "successful_negotiations",
-        "won_deal": "won_deals",
-        "run_succeeded": "successful_runs",
-        "run_failed": "failed_runs",
-    }
+class PlatformRegistry:
+    """Registry of platform adapters and persistent metric presentation."""
 
     def __init__(self):
-        self._metrics: dict[str, PlatformPerformanceMetrics] = {}
-
-    def ensure_platform(self, platform_key: str) -> PlatformPerformanceMetrics:
-        key = platform_key.strip().lower()
-        if key not in self._metrics:
-            self._metrics[key] = PlatformPerformanceMetrics(platform_key=key)
-        return self._metrics[key]
-
-    def record_outcome(
-        self,
-        platform_key: str,
-        event_type: str,
-        count: int = 1,
-    ) -> PlatformPerformanceMetrics:
-        if event_type not in self.EVENT_FIELD_MAP:
-            raise ValueError(
-                f"Unsupported outcome event '{event_type}'. "
-                f"Expected one of: {', '.join(self.EVENT_FIELD_MAP)}."
-            )
-        if not isinstance(count, int) or isinstance(count, bool) or count < 1:
-            raise ValueError("count must be a positive integer.")
-
-        metrics = self.ensure_platform(platform_key)
-        attr = self.EVENT_FIELD_MAP[event_type]
-        setattr(metrics, attr, getattr(metrics, attr) + count)
-        return metrics
-
-    def get_metrics(self, platform_key: str) -> PlatformPerformanceMetrics:
-        return self.ensure_platform(platform_key)
-
-    def rank_platforms(
-        self,
-        platform_keys: Optional[list[str]] = None,
-    ) -> list[PlatformPerformanceMetrics]:
-        """
-        Rank platforms dynamically by measured business outcomes (never by a
-        permanent hardcoded platform priority).
-        """
-        keys = (
-            [k.strip().lower() for k in platform_keys]
-            if platform_keys is not None
-            else list(self._metrics.keys())
-        )
-        items = [self.ensure_platform(key) for key in keys]
-        items.sort(
-            key=lambda m: (
-                -m.business_value_score,
-                -m.won_deals,
-                -m.qualified_opportunities,
-                m.platform_key,
-            )
-        )
-        return items
-
-
-class PlatformRegistry:
-    """Central registry of freelance platform adapters and performance tracking."""
-
-    def __init__(
-        self,
-        performance_tracker: Optional[PlatformPerformanceTracker] = None,
-    ):
         self._adapters: dict[str, BasePlatformAdapter] = {}
         self._alias_map: dict[str, str] = {}
-        self.performance = performance_tracker or PlatformPerformanceTracker()
 
     @staticmethod
     def _normalize_key(value: str) -> str:
@@ -260,7 +188,6 @@ class PlatformRegistry:
         self._alias_map[key] = key
         self._alias_map[self._normalize_key(adapter.display_name)] = key
         self._alias_map[adapter.display_name.strip().lower()] = key
-        self.performance.ensure_platform(key)
 
     def get(self, identifier: str) -> Optional[BasePlatformAdapter]:
         if not isinstance(identifier, str) or not identifier.strip():
@@ -293,9 +220,28 @@ class PlatformRegistry:
             )
         ]
 
-    def get_dynamic_ranking(self) -> list[dict]:
-        """Return dynamic business-outcome rankings enriched with capability summaries."""
-        ranked_metrics = self.performance.rank_platforms(list(self._adapters.keys()))
+    def get_dynamic_ranking(
+        self,
+        metrics: Iterable[PlatformPerformanceMetrics],
+    ) -> list[dict]:
+        """Rank persisted organization metrics and enrich them with capabilities."""
+        metrics_by_platform = {
+            metric.platform_key: metric
+            for metric in metrics
+            if metric.platform_key in self._adapters
+        }
+        ranked_metrics = [
+            metrics_by_platform.get(key, PlatformPerformanceMetrics(platform_key=key))
+            for key in self._adapters
+        ]
+        ranked_metrics.sort(
+            key=lambda metric: (
+                -metric.business_value_score,
+                -metric.won_deals,
+                -metric.qualified_opportunities,
+                metric.platform_key,
+            )
+        )
         results = []
         for rank_index, metrics in enumerate(ranked_metrics, start=1):
             adapter = self._adapters[metrics.platform_key]
@@ -314,9 +260,10 @@ class PlatformRegistry:
 
 
 def build_default_platform_registry() -> PlatformRegistry:
-    """Create a registry populated with Truelancer and the 5 planned platforms."""
+    """Create a registry populated with automated and manual platform adapters."""
     registry = PlatformRegistry()
     registry.register(TruelancerAdapter())
+    registry.register(HimalayasAdapter())
     for profile in _build_planned_manual_profiles():
         registry.register(ManualFallbackAdapter(profile=profile))
     return registry

@@ -34,6 +34,7 @@ from backend.src.knowledge.storage_service import KnowledgeStorageService
 DOCUMENTS_TABLE = "knowledge_documents"
 VERSIONS_TABLE = "knowledge_document_versions"
 REVIEW_EVENTS_TABLE = "knowledge_review_events"
+MAX_DOCUMENT_LIST_LIMIT = 100
 
 REVIEW_VERSION_RPC = "review_knowledge_document_version"
 DELETE_UNVERSIONED_DOCUMENT_RPC = "delete_knowledge_document_if_unversioned"
@@ -238,6 +239,8 @@ def _row_to_review_event(
 class KnowledgeRepository:
     """Organization-scoped persistence layer for Knowledge Base entities."""
 
+    is_persistent = True
+
     def __init__(self, supabase_client: Any):
         if supabase_client is None or not hasattr(supabase_client, "table"):
             raise ValueError(
@@ -272,21 +275,21 @@ class KnowledgeRepository:
 
         title = _require_non_empty(document.title, "document.title")
         created_by = _require_non_empty(document.created_by, "document.created_by")
+        if document.status != DocumentStatus.ACTIVE:
+            raise KnowledgeApprovalRuleError(
+                "New knowledge documents must start active."
+            )
 
-        now_utc = datetime.now(timezone.utc)
-        created_at = document.created_at or now_utc
-        updated_at = document.updated_at or created_at
+        created_at = document.created_at or datetime.now(timezone.utc)
 
         payload = {
             "id": doc_id,
             "organization_id": org_id,
             "title": title,
             "created_by": created_by,
-            "status": document.status.value,
             "description": document.description,
             "category": document.category,
             "created_at": _serialize_datetime(created_at),
-            "updated_at": _serialize_datetime(updated_at),
         }
 
         try:
@@ -346,9 +349,19 @@ class KnowledgeRepository:
         status: DocumentStatus | None = None,
         category: str | None = None,
         include_retired: bool = False,
+        limit: int | None = None,
     ) -> list[KnowledgeDocument]:
         """List all knowledge documents belonging to one organization."""
         org_id = _require_non_empty(organization_id, "organization_id")
+        if limit is not None and (
+            not isinstance(limit, int)
+            or isinstance(limit, bool)
+            or limit < 1
+            or limit > MAX_DOCUMENT_LIST_LIMIT
+        ):
+            raise ValueError(
+                f"limit must be between 1 and {MAX_DOCUMENT_LIST_LIMIT}."
+            )
 
         try:
             query = (
@@ -364,7 +377,10 @@ class KnowledgeRepository:
             if category is not None and category.strip():
                 query = query.eq("category", category.strip())
 
-            response = query.order("created_at", desc=True).execute()
+            query = query.order("created_at", desc=True)
+            if limit is not None:
+                query = query.limit(limit)
+            response = query.execute()
         except Exception as exc:
             raise KnowledgeRepositoryError(
                 "Could not list knowledge documents."
@@ -437,10 +453,12 @@ class KnowledgeRepository:
         self,
         organization_id: str,
         document_id: str,
+        actor_id: str,
     ) -> bool:
         """
         Atomically delete a newly created document ONLY if it belongs to
-        `organization_id` and has zero persisted versions.
+        `organization_id`, was created by the active `actor_id`, and has zero
+        persisted versions.
 
         Delegates to a PostgreSQL RPC function (`delete_knowledge_document_if_unversioned`)
         so checking for versions and deleting the document execute atomically
@@ -448,6 +466,7 @@ class KnowledgeRepository:
         """
         org_id = _require_non_empty(organization_id, "organization_id")
         doc_id = _require_non_empty(document_id, "document_id")
+        user_id = _require_non_empty(actor_id, "actor_id")
 
         if not hasattr(self._client, "rpc"):
             raise KnowledgeRepositoryError(
@@ -461,6 +480,7 @@ class KnowledgeRepository:
                     {
                         "p_organization_id": org_id,
                         "p_document_id": doc_id,
+                        "p_actor_id": user_id,
                     },
                 )
                 .execute()
@@ -564,6 +584,10 @@ class KnowledgeRepository:
             raise KnowledgeApprovalRuleError(
                 "Newly submitted document versions must start with pending approval."
             )
+        if version.processing_status != ProcessingStatus.PENDING:
+            raise KnowledgeApprovalRuleError(
+                "Newly submitted document versions must start pending processing."
+            )
 
         parent_doc = self.get_document(org_id, doc_id)
         if parent_doc is None:
@@ -598,14 +622,7 @@ class KnowledgeRepository:
             "file_size_bytes": version.file_size_bytes,
             "sha256": sha256,
             "uploaded_by": uploaded_by,
-            "processing_status": version.processing_status.value,
-            "approval_status": ApprovalStatus.PENDING.value,
-            "extracted_data": version.extracted_data,
-            "processing_error": version.processing_error,
-            "approved_by": None,
-            "approved_at": None,
             "uploaded_at": _serialize_datetime(uploaded_at),
-            "review_notes": None,
         }
 
         try:

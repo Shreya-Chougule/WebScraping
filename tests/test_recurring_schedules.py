@@ -133,9 +133,15 @@ def schedule_api():
                 "SUPABASE_URL": "https://example.supabase.co",
                 "SUPABASE_SERVICE_ROLE_KEY": "test-key",
                 "ENVIRONMENT": "development",
+                "APP_ENV": "development",
                 "AUTH_REQUIRED": "true",
                 "JWT_SECRET_KEY": "test-jwt-secret-key-at-least-32-bytes-long",
                 "SCHEDULER_ENABLED": "false",
+                # The scheduled-run handler is exercised with its pipeline
+                # patched below. Keep provider configuration synthetic so
+                # importing the developer .env can never trigger a live run.
+                "SCRAPING_PROVIDER": "scraperapi",
+                "SCRAPER_API_KEY": "pytest-not-a-provider-key",
             },
         ),
         patch("backend.supabase_client.create_client") as mock_create_client,
@@ -216,7 +222,7 @@ class InMemoryScheduleTable:
         return SimpleNamespace(data=[])
 
 
-def test_schedule_crud_pause_resume_and_execution(schedule_api):
+def test_admin_schedule_crud_pause_resume_and_execution(schedule_api):
     module, mock_client, client = schedule_api
     source_id = str(uuid4())
     store = {
@@ -232,9 +238,9 @@ def test_schedule_crud_pause_resume_and_execution(schedule_api):
 
     token = module.create_access_token({
         "sub": str(uuid4()),
-        "email": "viewer@scrapescout.com",
-        "role": "viewer",
-        "full_name": "Viewer User",
+        "email": "admin@scrapescout.com",
+        "role": "admin",
+        "full_name": "Admin User",
     })
     headers = {"Authorization": f"Bearer {token}"}
 

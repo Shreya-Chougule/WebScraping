@@ -1,6 +1,10 @@
 
 -- Migration 01: Authentication, Users & Role-Based Access Control
 -- Apply only after reviewing and approving this migration.
+-- LEGACY DRAFT - DO NOT APPLY under the current organization-membership design.
+-- The approved bootstrap procedure requires owner-controlled profile,
+-- organization, membership, and audit creation; it does not install an
+-- Auth-user profile trigger. The function owner/ACL has not been verified.
 
 CREATE TABLE IF NOT EXISTS public.users (
     id UUID PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,

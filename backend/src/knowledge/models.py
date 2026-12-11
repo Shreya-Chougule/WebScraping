@@ -9,6 +9,7 @@ class UserRole(str, Enum):
     ADMIN = "admin"
     EMPLOYEE = "employee"
     TEAM_MANAGER = "team_manager"
+    VIEWER = "viewer"
 
 
 class DocumentStatus(str, Enum):

@@ -24,6 +24,7 @@ class ExtractedProject:
     category: Optional[str] = None
     confidence_score: Optional[float] = None
     is_relevant: bool = True
+    availability: Optional[str] = None
 
     def to_dict(self) -> dict:
         """Convert the project into a dictionary for export."""

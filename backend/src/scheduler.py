@@ -28,9 +28,9 @@ def _validate_provider(provider: str) -> str:
     if not isinstance(provider, str):
         raise ValueError(f"Provider must be a string, got {type(provider).__name__}")
     normalized = provider.strip().lower()
-    if normalized not in ("direct", "scraperapi"):
+    if normalized not in ("scraperapi",):
         raise ValueError(
-            f"Invalid SCRAPING_PROVIDER: '{provider}'. Allowed values are 'direct' or 'scraperapi'."
+            "Truelancer scheduled discovery requires SCRAPING_PROVIDER=scraperapi."
         )
     return normalized
 
@@ -84,14 +84,14 @@ def scheduled_truelancer_job(
 ):
     """
     Execute one scheduled Truelancer pipeline run.
-    Forwards the selected provider (e.g. 'direct' or 'scraperapi') to the pipeline.
+    Forwards only the explicitly configured ScraperAPI provider to the pipeline.
     Catches and logs all errors so a failure never stops future scheduled executions.
     """
     try:
         logger.info("Starting scheduled Truelancer pipeline.")
 
         # Resolve provider from argument or environment variable and validate
-        raw_provider = provider or os.getenv("SCRAPING_PROVIDER", "direct")
+        raw_provider = provider or os.getenv("SCRAPING_PROVIDER", "")
         resolved_provider = _validate_provider(raw_provider)
 
 
@@ -202,7 +202,7 @@ def start_scheduler_from_config() -> Optional[BackgroundScheduler]:
     - SCHEDULER_START_URL: required when enabled
     - SCHEDULER_MAX_PAGES: positive integer (default: 3)
     - SCHEDULER_MIN_REQUEST_INTERVAL: non-negative float (default: 1.0)
-    - SCRAPING_PROVIDER: 'direct' or 'scraperapi' (default: 'direct')
+    - SCRAPING_PROVIDER: 'scraperapi' (required; no direct HTTP fallback)
 
     Returns:
         The running BackgroundScheduler instance if SCHEDULER_ENABLED is True,
@@ -264,7 +264,7 @@ def start_scheduler_from_config() -> Optional[BackgroundScheduler]:
             f"Invalid SCHEDULER_MIN_REQUEST_INTERVAL: '{interval_req_raw}'. Must be a number >= 0."
         )
 
-    provider = os.getenv("SCRAPING_PROVIDER", "direct").strip().lower()
+    provider = os.getenv("SCRAPING_PROVIDER", "").strip().lower()
 
     # Validate provider before starting scheduler
     validated_provider = _validate_provider(provider)
