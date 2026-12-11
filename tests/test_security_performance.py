@@ -15,8 +15,18 @@ sys.path.insert(0, str(BACKEND_DIR))
 
 from main import app
 from security import sanitize_csv_cell, is_rate_limited, reset_rate_limits
+from auth import create_access_token
 
 client = TestClient(app)
+
+
+def admin_headers():
+    token = create_access_token({
+        "sub": str(uuid4()),
+        "email": "admin@scrapescout.com",
+        "role": "admin",
+    })
+    return {"Authorization": f"Bearer {token}"}
 
 
 def test_sanitize_csv_cell_escapes_formulas():
@@ -116,7 +126,7 @@ def test_test_db_returns_only_safe_status_without_leaking_records(monkeypatch):
 
     monkeypatch.setattr("main.supabase", FakeSupabase())
 
-    response = client.get("/test-db")
+    response = client.get("/test-db", headers=admin_headers())
     assert response.status_code == 200
 
     data = response.json()
@@ -144,7 +154,7 @@ def test_test_db_database_error_does_not_leak_internals(monkeypatch):
 
     monkeypatch.setattr("main.supabase", FakeSupabase())
 
-    response = client.get("/test-db")
+    response = client.get("/test-db", headers=admin_headers())
     assert response.status_code == 200
 
     data = response.json()

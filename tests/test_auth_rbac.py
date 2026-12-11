@@ -11,6 +11,17 @@ sys.path.insert(0, str(BACKEND_DIR))
 
 from main import app
 from auth import create_access_token
+import main
+
+
+@pytest.fixture(autouse=True)
+def avoid_external_supabase_signup_in_tests(monkeypatch):
+    from backend.supabase_auth_http import SupabaseAuthError
+
+    def unavailable(*_args, **_kwargs):
+        raise SupabaseAuthError("mocked unavailable")
+
+    monkeypatch.setattr(main, "supabase_auth_sign_up", unavailable)
 
 client = TestClient(app)
 
@@ -145,7 +156,7 @@ def test_logout_endpoint():
     })
     response = client.post("/auth/logout", headers={"Authorization": f"Bearer {token}"})
     assert response.status_code == 200
-    assert "Successfully logged out" in response.json()["message"]
+    assert "backend token remains valid" in response.json()["message"]
 
 
 def test_register_cannot_assign_admin_role():
@@ -186,6 +197,7 @@ def test_production_jwt_requires_explicit_key(monkeypatch):
     from auth import get_jwt_secret, DEFAULT_DEV_SECRET
 
     monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setenv("APP_ENV", "production")
     monkeypatch.delenv("JWT_SECRET_KEY", raising=False)
     monkeypatch.delenv("SUPABASE_JWT_SECRET", raising=False)
 
@@ -197,6 +209,7 @@ def test_production_jwt_rejects_default_dev_key(monkeypatch):
     from auth import get_jwt_secret, DEFAULT_DEV_SECRET
 
     monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setenv("APP_ENV", "production")
     monkeypatch.setenv("JWT_SECRET_KEY", DEFAULT_DEV_SECRET)
 
     with pytest.raises(RuntimeError, match="Production environment requires an explicitly"):
@@ -207,6 +220,7 @@ def test_production_jwt_rejects_short_key(monkeypatch):
     from auth import get_jwt_secret
 
     monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setenv("APP_ENV", "production")
     monkeypatch.setenv("JWT_SECRET_KEY", "too-short-secret-key-16b")
 
     with pytest.raises(RuntimeError, match="at least 32 characters long"):
@@ -218,6 +232,7 @@ def test_production_jwt_accepts_valid_secure_key(monkeypatch):
 
     secure_key = "a-very-secure-production-jwt-key-with-64-characters-entropy-check-1234"
     monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setenv("APP_ENV", "production")
     monkeypatch.setenv("JWT_SECRET_KEY", secure_key)
 
     assert get_jwt_secret() == secure_key
@@ -238,9 +253,11 @@ def test_login_issued_token_is_consistently_verifiable_by_protected_endpoints():
     assert me_res.json()["email"] == "admin@scrapescout.com"
     assert me_res.json()["role"] == "admin"
 
-    # Verify token can access other protected endpoints
+    # A legacy application token authenticates the old profile endpoint but
+    # cannot establish the trusted Supabase organization context required by
+    # persistent recipient-scoped notifications.
     notifs_res = client.get("/notifications", headers={"Authorization": f"Bearer {token}"})
-    assert notifs_res.status_code == 200
+    assert notifs_res.status_code == 403
 
 
 def test_supabase_auth_login_issues_consistent_backend_verifiable_token(monkeypatch):
@@ -317,6 +334,7 @@ def test_supabase_auth_register_issues_consistent_backend_verifiable_token(monke
         def table(self, name): return FakeTable()
 
     monkeypatch.setattr("main.supabase", FakeSupabase())
+    monkeypatch.setattr("main.supabase_auth_sign_up", lambda *_args: {"id": str(uuid4())})
 
     unique_email = f"sb_reg_{uuid4().hex[:6]}@example.com"
     reg_res = client.post("/auth/register", json={

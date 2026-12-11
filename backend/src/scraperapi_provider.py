@@ -22,7 +22,8 @@ import requests
 logger = logging.getLogger("scrapescout.scraperapi")
 
 SCRAPER_API_URL = "https://api.scraperapi.com/"
-DEFAULT_TIMEOUT = 30
+# ScraperAPI support recommends a 60-second timeout for standard requests.
+DEFAULT_TIMEOUT = 60
 
 
 class ScraperAPIError(Exception):
@@ -152,6 +153,10 @@ class ScraperAPIClient:
                 self.base_url,
                 params=params,
                 timeout=request_timeout,
+                # The target URL is caller-controlled input. Never let the
+                # HTTP client follow a provider redirect to an unvalidated
+                # host or treat a destination redirect as successful content.
+                allow_redirects=False,
             )
         except requests.Timeout as exc:
             safe_msg = redact_api_key(str(exc), self._api_key)

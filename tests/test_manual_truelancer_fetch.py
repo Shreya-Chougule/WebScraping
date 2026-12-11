@@ -27,6 +27,7 @@ def backend_app():
                 "SUPABASE_URL": "https://example.supabase.co",
                 "SUPABASE_SERVICE_ROLE_KEY": "test-key",
                 "ENVIRONMENT": "development",
+                "APP_ENV": "development",
                 "AUTH_REQUIRED": "true",
                 "JWT_SECRET_KEY": "test-jwt-secret-key-at-least-32-bytes-long",
                 "SCRAPING_PROVIDER": "scraperapi",
@@ -110,15 +111,16 @@ def make_extracted_project(
     )
 
 
-def test_manual_fetch_requires_authentication(backend_app):
+def test_legacy_manual_fetch_is_disabled_before_provider_access(backend_app):
     _, _, client = backend_app
     response = client.post("/scrape/truelancer/manual")
-    assert response.status_code == 401
+    assert response.status_code == 503
+    assert "unavailable" in response.json()["detail"].lower()
 
 
-def test_manual_fetch_allows_authenticated_viewer(backend_app):
+def test_legacy_manual_fetch_stays_disabled_for_authenticated_admin(backend_app):
     module, mock_client, client = backend_app
-    headers = make_auth_header(module, role="viewer")
+    headers = make_auth_header(module, role="admin")
     truelancer_id = str(uuid4())
 
     mock_client.table.side_effect = lambda name: FakeTableQuery(
@@ -144,8 +146,16 @@ def test_manual_fetch_allows_authenticated_viewer(backend_app):
     ):
         response = client.post("/scrape/truelancer/manual", headers=headers)
 
-    assert response.status_code == 200
-    assert response.json()["status"] == "SUCCESS"
+    assert response.status_code == 503
+
+
+def test_legacy_manual_fetch_stays_unavailable_for_viewer(backend_app):
+    module, _, client = backend_app
+    response = client.post(
+        "/scrape/truelancer/manual",
+        headers=make_auth_header(module, role="viewer"),
+    )
+    assert response.status_code == 503
 
 
 def test_admin_only_delete_project_remains_protected_for_viewer(backend_app):
@@ -155,7 +165,7 @@ def test_admin_only_delete_project_remains_protected_for_viewer(backend_app):
     assert response.status_code == 403
 
 
-def test_manual_fetch_returns_404_when_truelancer_missing(backend_app):
+def test_legacy_manual_fetch_does_not_query_missing_source_when_disabled(backend_app):
     module, mock_client, client = backend_app
     headers = make_auth_header(module, role="admin")
 
@@ -166,11 +176,10 @@ def test_manual_fetch_returns_404_when_truelancer_missing(backend_app):
     )
 
     response = client.post("/scrape/truelancer/manual", headers=headers)
-    assert response.status_code == 404
-    assert "not configured" in response.json()["detail"].lower()
+    assert response.status_code == 503
 
 
-def test_manual_fetch_returns_400_when_truelancer_inactive(backend_app):
+def test_legacy_manual_fetch_does_not_inspect_inactive_source_when_disabled(backend_app):
     module, mock_client, client = backend_app
     headers = make_auth_header(module, role="admin")
 
@@ -186,11 +195,10 @@ def test_manual_fetch_returns_400_when_truelancer_inactive(backend_app):
     )
 
     response = client.post("/scrape/truelancer/manual", headers=headers)
-    assert response.status_code == 400
-    assert "inactive" in response.json()["detail"].lower()
+    assert response.status_code == 503
 
 
-def test_manual_fetch_runs_pipeline_and_assigns_source_id(backend_app):
+def test_legacy_manual_fetch_never_runs_pipeline_or_global_persistence(backend_app):
     module, mock_client, client = backend_app
     headers = make_auth_header(module, role="admin")
 
@@ -296,28 +304,12 @@ def test_manual_fetch_runs_pipeline_and_assigns_source_id(backend_app):
             json={"max_pages": 2, "min_request_interval": 0.5},
         )
 
-    assert response.status_code == 200
-    body = response.json()
-    assert body["run_id"] == run_id
-    assert body["source_id"] == truelancer_id
-    assert body["source_name"] == "Truelancer"
-    assert body["provider"] == "scraperapi"
-    assert body["start_url"] == "https://www.truelancer.com/freelance-jobs"
-    assert body["status"] == "SUCCESS"
-    assert body["records_found"] == 4
-    assert body["inserted"] == 1
-    assert body["duplicate_skipped"] == 1
-    assert body["irrelevant_skipped"] == 1
-    assert body["missing_url_skipped"] == 1
-    assert body["failed"] == 0
-
-    assert len(inserted_projects) == 1
-    assert inserted_projects[0]["source_id"] == truelancer_id
-    assert len(run_updates) == 1
-    assert run_updates[0][1]["status"] == "SUCCESS"
+    assert response.status_code == 503
+    mock_pipeline.assert_not_called()
+    mock_client.table.assert_not_called()
 
 
-def test_manual_fetch_handles_missing_scraperapi_key_and_redacts(backend_app):
+def test_legacy_manual_fetch_does_not_reveal_provider_configuration(backend_app):
     module, mock_client, client = backend_app
     headers = make_auth_header(module, role="admin")
 
@@ -340,10 +332,10 @@ def test_manual_fetch_handles_missing_scraperapi_key_and_redacts(backend_app):
         response = client.post("/scrape/truelancer/manual", headers=headers)
 
     assert response.status_code == 503
-    assert "SCRAPER_API_KEY" in response.json()["detail"]
+    assert "SCRAPER_API_KEY" not in response.json()["detail"]
 
 
-def test_manual_fetch_handles_provider_access_error_with_redaction(backend_app):
+def test_legacy_manual_fetch_does_not_reveal_provider_errors(backend_app):
     module, mock_client, client = backend_app
     headers = make_auth_header(module, role="admin")
 
@@ -367,6 +359,5 @@ def test_manual_fetch_handles_provider_access_error_with_redaction(backend_app):
     ):
         response = client.post("/scrape/truelancer/manual", headers=headers)
 
-    assert response.status_code == 502
+    assert response.status_code == 503
     assert "SECRET123" not in response.json()["detail"]
-    assert "[REDACTED]" in response.json()["detail"]

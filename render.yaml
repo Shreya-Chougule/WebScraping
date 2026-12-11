@@ -10,11 +10,17 @@ services:
         sync: false
       - key: SUPABASE_SERVICE_ROLE_KEY
         sync: false
+      - key: SUPABASE_ANON_KEY
+        sync: false
+      - key: FRONTEND_ORIGINS
+        sync: false
       - key: JWT_SECRET_KEY
         generateValue: true
       - key: ENVIRONMENT
         value: production
       - key: AUTH_REQUIRED
         value: "true"
+      - key: AUTH_MODE
+        value: "supabase"
       - key: SCHEDULER_ENABLED
         value: "false"

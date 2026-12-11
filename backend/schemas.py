@@ -153,7 +153,7 @@ class ScrapingRunResponse(BaseModel):
 class ManualTruelancerFetchRequest(BaseModel):
     max_pages: Optional[int] = Field(default=None, ge=1, le=20)
     min_request_interval: Optional[float] = Field(default=None, ge=0.0, le=60.0)
-    provider: Optional[Literal["direct", "scraperapi"]] = None
+    provider: Optional[Literal["scraperapi"]] = None
 
 
 class ManualTruelancerFetchResponse(BaseModel):
@@ -226,6 +226,13 @@ class ScheduleResponse(ScheduleBase):
 class UserLogin(BaseModel):
     email: str = Field(min_length=3)
     password: str = Field(min_length=6)
+    # Optional one-time capability carried by a manually shared invitation URL.
+    # The API hashes it immediately and never logs or persists the raw token.
+    invitation_token: Optional[str] = Field(default=None, min_length=43, max_length=128)
+
+
+class InvitationAccept(BaseModel):
+    invitation_token: str = Field(min_length=43, max_length=128)
 
 
 class UserRegister(BaseModel):
@@ -235,7 +242,7 @@ class UserRegister(BaseModel):
 
 
 class UserRoleUpdate(BaseModel):
-    role: Literal["admin", "viewer"]
+    role: Literal["admin", "employee", "team_manager", "viewer"]
 
 
 
@@ -245,6 +252,10 @@ class UserResponse(BaseModel):
     role: str = "viewer"
     full_name: Optional[str] = None
     created_at: Optional[datetime] = None
+    organization_id: Optional[str] = None
+    membership_id: Optional[str] = None
+    team_ids: List[str] = Field(default_factory=list)
+    member_team_ids: List[str] = Field(default_factory=list)
 
     model_config = ConfigDict(from_attributes=True)
 

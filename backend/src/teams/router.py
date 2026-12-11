@@ -1,0 +1,493 @@
+﻿"""
+Team management router.
+
+Provides organization-scoped team reads and audited team management. The
+organization membership context is always trusted. Team writes are disabled
+until a reviewed database migration is installed and explicitly enabled; they use
+narrow organization-scoped RPCs rather than direct table writes.
+
+Authorization:
+- Admins: see all teams and members in their organization.
+- Team Managers: see only teams they manage (team_ids).
+- Employees: see only teams they belong to (member_team_ids).
+- Viewers: no team access.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+import secrets
+from datetime import datetime, timedelta, timezone
+from typing import List, Literal
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
+from pydantic import BaseModel, ConfigDict, Field
+
+try:
+    from backend.auth import CurrentUser, require_authenticated
+except ImportError:
+    from auth import CurrentUser, require_authenticated  # type: ignore[no-redef]
+
+try:
+    from backend.src.business_ops.context import TrustedBusinessContext
+except ImportError:
+    from src.business_ops.context import TrustedBusinessContext  # type: ignore[no-redef]
+
+
+router = APIRouter(prefix="/teams", tags=["teams"])
+
+
+class TeamSummary(BaseModel):
+    """Team accessible to the current user."""
+
+    team_id: str
+    scope: str  # "organization" | "managed" | "member"
+    model_config = ConfigDict(from_attributes=True)
+
+
+class TeamMembershipResponse(BaseModel):
+    """Team membership context derived from trusted organization membership."""
+
+    organization_id: str
+    user_id: str
+    role: str
+    managed_team_ids: List[str] = Field(default_factory=list)
+    member_team_ids: List[str] = Field(default_factory=list)
+    organization_team_ids: List[str] = Field(default_factory=list)
+    accessible_teams: List[TeamSummary] = Field(default_factory=list)
+
+
+class InvitationCreate(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+    role: Literal["employee", "team_manager", "viewer"]
+
+
+class MembershipChange(BaseModel):
+    role: Literal["employee", "team_manager", "viewer"]
+    status: Literal["active", "inactive", "suspended"]
+
+
+class WorkforceSettingsUpdate(BaseModel):
+    availability: Literal["available", "unavailable"]
+    capacity: int = Field(ge=0)
+
+
+class MembershipAdminRecord(BaseModel):
+    membership_id: str
+    user_id: str
+    email: str | None = None
+    full_name: str | None = None
+    role: str
+    status: str
+
+
+class InvitationAdminRecord(BaseModel):
+    id: str
+    email: str
+    role: str
+    status: str
+    expires_at: str | None = None
+    created_at: str | None = None
+
+
+class WorkforceRecord(BaseModel):
+    user_id: str
+    email: str | None = None
+    full_name: str | None = None
+    availability: Literal["available", "unavailable"]
+    capacity: int = Field(ge=0)
+    current_workload: int = Field(ge=0)
+
+
+class TeamCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+
+
+class TeamMemberStatusUpdate(BaseModel):
+    status: Literal["active", "inactive"]
+
+
+def _get_trusted_context(
+    current_user: CurrentUser = Depends(require_authenticated),
+) -> TrustedBusinessContext:
+    """Build trusted business context; fail closed if org membership absent."""
+    try:
+        return TrustedBusinessContext.from_current_user(current_user)
+    except (ValueError, AttributeError, TypeError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="An active organization membership is required for team access.",
+        ) from exc
+
+
+def _require_admin(ctx: TrustedBusinessContext) -> None:
+    if ctx.role != "admin":
+        raise HTTPException(status_code=403, detail="Organization administrator access is required.")
+
+
+def _membership_repository():
+    try:
+        from ..business_ops.supabase_factory import create_persistent_supabase_client
+        from backend.organization_membership import SupabaseOrganizationMembershipRepository
+
+        return SupabaseOrganizationMembershipRepository(create_persistent_supabase_client())
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Organization membership service is unavailable.") from exc
+
+
+def _team_management_repository():
+    try:
+        from ..business_ops.supabase_factory import create_persistent_supabase_client
+        from .repository import SupabaseTeamManagementRepository
+
+        return SupabaseTeamManagementRepository(create_persistent_supabase_client())
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Team management service is unavailable.") from exc
+
+
+def _correlation_id(value: str | None) -> str | None:
+    if value and re.fullmatch(r"[A-Za-z0-9_.:-]{1,100}", value):
+        return value
+    return None
+
+
+@router.get("/my-membership", response_model=TeamMembershipResponse)
+def get_my_team_membership(
+    current_user: CurrentUser = Depends(require_authenticated),
+    ctx: TrustedBusinessContext = Depends(_get_trusted_context),
+) -> TeamMembershipResponse:
+    """
+    Return the calling user's team membership derived from their active
+    organization membership.
+
+    - Team IDs in `managed_team_ids` are teams this user manages.
+    - Team IDs in `member_team_ids` are teams this user belongs to.
+    - Viewers have no team access and both lists will be empty.
+    """
+    if ctx.role == "viewer":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Viewers do not have team access.",
+        )
+
+    accessible: List[TeamSummary] = []
+    for team_id in ctx.organization_team_ids:
+        accessible.append(TeamSummary(team_id=team_id, scope="organization"))
+    for team_id in ctx.team_ids:
+        accessible.append(TeamSummary(team_id=team_id, scope="managed"))
+    for team_id in ctx.member_team_ids:
+        accessible.append(TeamSummary(team_id=team_id, scope="member"))
+
+    return TeamMembershipResponse(
+        organization_id=ctx.organization_id,
+        user_id=ctx.user_id,
+        role=ctx.role,
+        managed_team_ids=sorted(ctx.team_ids),
+        member_team_ids=sorted(ctx.member_team_ids),
+        organization_team_ids=sorted(ctx.organization_team_ids),
+        accessible_teams=accessible,
+    )
+
+
+@router.get("/access-check/{team_id}")
+def check_team_access(
+    team_id: str,
+    ctx: TrustedBusinessContext = Depends(_get_trusted_context),
+) -> dict:
+    """
+    Check whether the current user may access a specific team.
+
+    Returns 200 with access=True if permitted, or 403 otherwise.
+    Does NOT indicate the existence of the team â€” only the caller's
+    authorization to operate within it.
+    """
+    if not team_id or not team_id.strip():
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="A valid team_id is required.",
+        )
+    if not ctx.can_access_team(team_id.strip()):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You do not have access to this team.",
+        )
+    return {"access": True, "team_id": team_id.strip(), "scope": ctx.role}
+
+
+@router.get("/manage")
+def list_team_management_directory(ctx: TrustedBusinessContext = Depends(_get_trusted_context)):
+    """Return teams and assignments to an Admin in the verified organization."""
+    _require_admin(ctx)
+    try:
+        result = _team_management_repository().admin_directory(ctx)
+        result["writes_enabled"] = _team_writes_enabled()
+        return result
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Team directory is unavailable.") from exc
+
+
+@router.post("/teams", status_code=201)
+def create_team(
+    payload: TeamCreate,
+    ctx: TrustedBusinessContext = Depends(_get_trusted_context),
+    request_id: str | None = Header(default=None, alias="X-Request-ID"),
+):
+    """Create an organization team through the audited Admin RPC."""
+    _require_admin(ctx)
+    _require_team_writes_enabled()
+    name = payload.name.strip()
+    if not name or any(ord(character) < 32 or ord(character) == 127 for character in name):
+        raise HTTPException(status_code=422, detail="Enter a valid team name.")
+    repository = _team_management_repository()
+    try:
+        team_id = repository.create_team(ctx, name, _correlation_id(request_id))
+    except HTTPException:
+        raise
+    except Exception as exc:
+        from .repository import TeamNameConflict
+        if isinstance(exc, TeamNameConflict):
+            raise HTTPException(status_code=409, detail="A team with this name already exists.") from None
+        raise HTTPException(status_code=503, detail="The team could not be created.") from None
+    return {"team_id": team_id, "name": name, "status": "active"}
+
+
+@router.put("/teams/{team_id}/members/{user_id}")
+def set_team_member_status(
+    team_id: UUID,
+    user_id: UUID,
+    payload: TeamMemberStatusUpdate,
+    ctx: TrustedBusinessContext = Depends(_get_trusted_context),
+    request_id: str | None = Header(default=None, alias="X-Request-ID"),
+):
+    """Assign or remove an eligible employee/manager through the audited RPC.
+
+    The database derives team role from the target's active organization
+    membership; callers cannot choose or elevate the team role.
+    """
+    _require_admin(ctx)
+    _require_team_writes_enabled()
+    try:
+        membership_id = _team_management_repository().set_member_status(
+            ctx, str(team_id), str(user_id), payload.status, _correlation_id(request_id)
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        from .repository import OrganizationMembershipNotEligible, TeamMembershipNotFound, TeamNotFound
+        if isinstance(exc, TeamNotFound):
+            raise HTTPException(status_code=404, detail="The active team was not found.") from None
+        if isinstance(exc, OrganizationMembershipNotEligible):
+            raise HTTPException(status_code=422, detail="Only active Employees and Team Managers can be assigned.") from None
+        if isinstance(exc, TeamMembershipNotFound):
+            raise HTTPException(status_code=404, detail="The team membership was not found.") from None
+        raise HTTPException(status_code=503, detail="Team membership could not be updated.") from None
+    return {"team_id": str(team_id), "user_id": str(user_id), "membership_id": membership_id, "status": payload.status}
+
+
+def _team_writes_enabled() -> bool:
+    import os
+    return os.getenv("TEAM_MANAGEMENT_WRITES_ENABLED", "false").strip().lower() == "true"
+
+
+def _require_team_writes_enabled() -> None:
+    if not _team_writes_enabled():
+        raise HTTPException(
+            status_code=503,
+            detail="Team changes are unavailable until the reviewed database migration is installed.",
+        )
+
+
+@router.get("/memberships", response_model=List[MembershipAdminRecord])
+def list_memberships(ctx: TrustedBusinessContext = Depends(_get_trusted_context)):
+    """List organization membership records for the authorized Admin only."""
+    _require_admin(ctx)
+    from backend.organization_membership import list_organization_memberships
+
+    client = _membership_repository()
+    return list_organization_memberships(client, ctx.organization_id)
+
+
+@router.get("/invitations", response_model=List[InvitationAdminRecord])
+def list_invitations(ctx: TrustedBusinessContext = Depends(_get_trusted_context)):
+    """List invitation metadata without token digests or raw capabilities."""
+    _require_admin(ctx)
+    try:
+        return _membership_repository().invitations(ctx.organization_id)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Organization invitations are unavailable.") from exc
+
+
+@router.post("/invitations", status_code=201)
+def create_invitation(
+    payload: InvitationCreate,
+    ctx: TrustedBusinessContext = Depends(_get_trusted_context),
+    request_id: str | None = Header(default=None, alias="X-Request-ID"),
+):
+    """Create a seven-day invitation and reveal its capability once to Admin.
+
+    No email is sent. The raw token exists only in this response; the database
+    receives its SHA-256 digest through the audited transactional RPC.
+    """
+    _require_admin(ctx)
+    if payload.role == "team_manager":
+        raise HTTPException(
+            status_code=409,
+            detail="Team Manager invitations are unavailable until an approved team assignment workflow exists.",
+        )
+    email = payload.email.strip().lower()
+    if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email):
+        raise HTTPException(status_code=422, detail="Enter a valid email address.")
+    token = secrets.token_urlsafe(32)
+    expires_at = datetime.now(timezone.utc) + timedelta(days=7)
+    try:
+        repository = _membership_repository()
+        invitation_id = repository.create_invitation(
+            context=ctx,
+            email=email,
+            role=payload.role,
+            token_digest=hashlib.sha256(token.encode("ascii")).hexdigest(),
+            expires_at=expires_at.isoformat(),
+            correlation_id=_correlation_id(request_id),
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        # Database/provider error strings may contain sensitive request data.
+        raise HTTPException(status_code=503, detail="The invitation could not be created.") from exc
+    return {
+        "id": invitation_id,
+        "email": email,
+        "role": payload.role,
+        "expires_at": expires_at.isoformat(),
+        "invitation_token": token,
+        "delivery": "manual_copy",
+    }
+
+
+@router.delete("/invitations/{invitation_id}")
+def revoke_invitation(
+    invitation_id: str,
+    ctx: TrustedBusinessContext = Depends(_get_trusted_context),
+    request_id: str | None = Header(default=None, alias="X-Request-ID"),
+):
+    _require_admin(ctx)
+    try:
+        result = _membership_repository().revoke_invitation(
+            context=ctx,
+            invitation_id=invitation_id,
+            correlation_id=_correlation_id(request_id),
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="The invitation could not be revoked.") from exc
+    return {"id": result, "status": "revoked"}
+
+
+@router.patch("/memberships/{membership_id}")
+def change_membership(
+    membership_id: str,
+    payload: MembershipChange,
+    ctx: TrustedBusinessContext = Depends(_get_trusted_context),
+    request_id: str | None = Header(default=None, alias="X-Request-ID"),
+):
+    """Change non-Admin membership role/status through the audited RPC."""
+    _require_admin(ctx)
+    try:
+        repository = _membership_repository()
+        if payload.role == "team_manager":
+            rows = repository.organization_memberships(ctx.organization_id)
+            current = next((row for row in rows if row.get("id") == membership_id), None)
+            if current is None:
+                raise HTTPException(status_code=404, detail="Organization membership was not found.")
+            if current.get("role") != "team_manager":
+                raise HTTPException(
+                    status_code=409,
+                    detail="Team Manager access requires an existing authorized team assignment.",
+                )
+        result = repository.change_membership(
+            context=ctx,
+            membership_id=membership_id,
+            role=payload.role,
+            status=payload.status,
+            correlation_id=_correlation_id(request_id),
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="The membership could not be updated.") from exc
+    return {"membership_id": result, "role": payload.role, "status": payload.status}
+
+
+@router.get("/workforce", response_model=List[WorkforceRecord])
+def list_workforce(ctx: TrustedBusinessContext = Depends(_get_trusted_context)):
+    """Read active employee availability and workload within this organization."""
+    _require_admin(ctx)
+    from backend.organization_membership import list_organization_memberships
+
+    repository = _membership_repository()
+    members = list_organization_memberships(repository, ctx.organization_id)
+    employees = [row for row in members if row["role"] == "employee" and row["status"] == "active"]
+    user_ids = [row["user_id"] for row in employees]
+    try:
+        settings = repository.workforce_settings(ctx.organization_id, user_ids)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Employee availability is unavailable.") from exc
+    by_user = {}
+    for row in settings:
+        if row.get("organization_id") != ctx.organization_id or row.get("user_id") not in user_ids:
+            raise HTTPException(status_code=503, detail="Employee availability could not be verified.")
+        by_user[row["user_id"]] = row
+    return [
+        {
+            "user_id": member["user_id"],
+            "email": member.get("email"),
+            "full_name": member.get("full_name"),
+            "availability": by_user.get(member["user_id"], {}).get("availability", "unavailable"),
+            "capacity": by_user.get(member["user_id"], {}).get("capacity", 0),
+            "current_workload": by_user.get(member["user_id"], {}).get("current_workload", 0),
+        }
+        for member in employees
+    ]
+
+
+@router.put("/workforce/{user_id}", response_model=WorkforceRecord)
+def update_workforce(
+    user_id: str,
+    payload: WorkforceSettingsUpdate,
+    ctx: TrustedBusinessContext = Depends(_get_trusted_context),
+):
+    """Update an active employee through the audited capacity-safe RPC."""
+    _require_admin(ctx)
+    repository = _membership_repository()
+    try:
+        from backend.organization_membership import list_organization_memberships
+
+        settings = repository.set_workforce_settings(
+            context=ctx,
+            user_id=user_id,
+            availability=payload.availability,
+            capacity=payload.capacity,
+        )
+        members = list_organization_memberships(repository, ctx.organization_id)
+        member = next((row for row in members if row["user_id"] == user_id and row["role"] == "employee" and row["status"] == "active"), None)
+        if member is None:
+            raise HTTPException(status_code=403, detail="Employee access is not authorized.")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Employee availability could not be updated.") from exc
+    return {
+        "user_id": user_id,
+        "email": member.get("email"),
+        "full_name": member.get("full_name"),
+        "availability": settings["availability"],
+        "capacity": settings["capacity"],
+        "current_workload": settings["current_workload"],
+    }

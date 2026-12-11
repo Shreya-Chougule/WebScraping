@@ -1,20 +1,40 @@
 ﻿
 import os
 import csv
+import hashlib
 import io
 import json
 import logging
+import re
 from datetime import datetime, timezone, timedelta, date, time
 from typing import List, Optional
 from uuid import UUID
 from contextlib import asynccontextmanager
+from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Query, Request, Depends, status
+from fastapi import FastAPI, Header, HTTPException, Query, Request, Depends, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from fastapi.openapi.utils import get_openapi
 from backend.supabase_client import create_client, Client
+try:
+    from src.knowledge.router import configure_knowledge_client, router as _knowledge_router
+except ImportError:
+    from backend.src.knowledge.router import configure_knowledge_client, router as _knowledge_router
+from backend.organization_membership import (
+    SupabaseOrganizationMembershipRepository,
+    list_organization_profiles,
+    normalize_role,
+    resolve_membership_context,
+)
+from backend.supabase_auth_http import (
+    SupabaseAuthError,
+    sign_in_with_password as supabase_password_sign_in,
+    sign_up as supabase_auth_sign_up,
+    sign_out as supabase_session_sign_out,
+)
+from backend.supabase_jwt import SupabaseTokenError, validate_supabase_access_token, validate_supabase_jwt_configuration
 
 
 logger = logging.getLogger("scrapescout.api")
@@ -35,6 +55,7 @@ try:
         ScrapingRunResponse,
         ManualTruelancerFetchRequest,
         ManualTruelancerFetchResponse,
+        InvitationAccept,
         ScheduleCreate,
         ScheduleUpdate,
         ScheduleResponse,
@@ -57,6 +78,9 @@ try:
         verify_password,
         get_local_user,
         add_local_user,
+        configure_membership_client,
+        supabase_tokens_enabled,
+        validate_auth_configuration,
     )
     from backend.notifications import (
         create_notification,
@@ -89,6 +113,7 @@ except ImportError:
         ScrapingRunResponse,
         ManualTruelancerFetchRequest,
         ManualTruelancerFetchResponse,
+        InvitationAccept,
         ScheduleCreate,
         ScheduleUpdate,
         ScheduleResponse,
@@ -111,6 +136,9 @@ except ImportError:
         verify_password,
         get_local_user,
         add_local_user,
+        configure_membership_client,
+        supabase_tokens_enabled,
+        validate_auth_configuration,
     )
     from notifications import (
         create_notification,
@@ -197,10 +225,20 @@ if not SUPABASE_URL or not SUPABASE_KEY:
     raise RuntimeError("Supabase environment variables are missing.")
 
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
+configure_membership_client(supabase)
+configure_knowledge_client(supabase)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    validate_auth_configuration()
+    if supabase_tokens_enabled():
+        validate_supabase_jwt_configuration()
+        if is_scheduler_enabled_in_env():
+            raise RuntimeError(
+                "Automated scraping is blocked in Supabase mode until source and schedule approval is implemented."
+            )
+
     # Initialize scheduler; propagate any exception so FastAPI startup fails when configuration is invalid
     start_scheduler_from_config()
 
@@ -239,7 +277,7 @@ def custom_openapi():
         "type": "http",
         "scheme": "bearer",
         "bearerFormat": "JWT",
-        "description": "Enter your backend JWT access token.",
+        "description": "Use the Supabase Auth access token in production; legacy HS256 tokens are development-only.",
     }
 
     http_methods = {
@@ -284,14 +322,72 @@ ALLOWED_ORIGINS = [
     for origin in FRONTEND_ORIGINS.split(",")
     if origin.strip()
 ]
+if not ALLOWED_ORIGINS or "*" in ALLOWED_ORIGINS:
+    raise RuntimeError("FRONTEND_ORIGINS must list exact origins; credentialed wildcard CORS is prohibited.")
+for _origin in ALLOWED_ORIGINS:
+    _parsed_origin = urlsplit(_origin)
+    if (_parsed_origin.scheme not in {"http", "https"} or not _parsed_origin.hostname
+            or _parsed_origin.username or _parsed_origin.password or _parsed_origin.path
+            or _parsed_origin.query or _parsed_origin.fragment):
+        raise RuntimeError("FRONTEND_ORIGINS must contain exact HTTP(S) origins without paths or credentials.")
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"],
+    allow_headers=["Authorization", "Content-Type", "Accept", "X-Requested-With", "Idempotency-Key"],
 )
+
+
+# ============================================================
+# INTEGRATED ROUTERS — registered after middleware
+# ============================================================
+# /teams exposes verified membership scope. /knowledge uses the private
+# organization-scoped Supabase Storage and metadata repositories. /chat uses durable, tenant-bound
+# conversation storage and approved Knowledge Base retrieval in Supabase mode;
+# its AI provider remains unavailable unless separately configured.
+# Platform capability reads are allowed by the security middleware; platform
+# manual platform intake is Admin-only, tenant-scoped, pending qualification,
+# and does not call external providers. Only individually validated Business
+# Operations routes are admitted by route_security; all other paths remain 503.
+
+try:
+    from src.chat.router import router as _chat_router
+    from src.teams.router import router as _teams_router
+    from src.platforms.router import router as _platforms_router, tenant_projects_router as _tenant_projects_router
+    from src.business_ops.router import business_ops_router as _business_ops_router
+    from src.business_ops.notification_router import router as _persistent_notifications_router
+except ImportError:
+    try:
+        from backend.src.chat.router import router as _chat_router
+        from backend.src.teams.router import router as _teams_router
+        from backend.src.platforms.router import router as _platforms_router, tenant_projects_router as _tenant_projects_router
+        from backend.src.business_ops.router import business_ops_router as _business_ops_router
+        from backend.src.business_ops.notification_router import router as _persistent_notifications_router
+    except ImportError:
+        _chat_router = None
+        _teams_router = None
+        _platforms_router = None
+        _tenant_projects_router = None
+        _business_ops_router = None
+        _persistent_notifications_router = None
+
+if _chat_router is not None:
+    app.include_router(_chat_router)
+if _teams_router is not None:
+    app.include_router(_teams_router)
+if _knowledge_router is not None:
+    app.include_router(_knowledge_router)
+if _platforms_router is not None:
+    app.include_router(_platforms_router)
+if (_tenant_projects_router is not None
+        and os.getenv("SCRAPESCOUT_TEST_LEGACY_PROJECT_ENDPOINTS") != "1"):
+    app.include_router(_tenant_projects_router)
+if _business_ops_router is not None:
+    app.include_router(_business_ops_router)
+if _persistent_notifications_router is not None:
+    app.include_router(_persistent_notifications_router)
 
 
 # ============================================================
@@ -306,7 +402,7 @@ def read_root():
 
 
 @app.get("/test-db")
-def test_db_connection():
+def test_db_connection(current_user: CurrentUser = Depends(require_admin)):
     """
     Test database connectivity.
     Returns only a safe connectivity status without returning actual project records
@@ -358,6 +454,49 @@ def login(credentials: UserLogin, request: Request):
     email = credentials.email.strip().lower()
     password = credentials.password
 
+    if supabase_tokens_enabled():
+        try:
+            auth_result = supabase_password_sign_in(email, password)
+        except SupabaseAuthError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid email or password.",
+                headers={"WWW-Authenticate": "Bearer"},
+            ) from exc
+
+        sb_user = auth_result["user"]
+        user_id = sb_user.get("id")
+        confirmed = sb_user.get("email_confirmed_at") or sb_user.get("confirmed_at")
+        if not isinstance(user_id, str) or not user_id.strip():
+            raise HTTPException(status_code=401, detail="Supabase identity is invalid.")
+        if not confirmed:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Confirmed Supabase sign-in is required.",
+            )
+        if credentials.invitation_token:
+            raw_invitation = credentials.invitation_token.strip()
+            # Invitations are high-entropy URL-safe capabilities. Reject other
+            # formats before hashing and never include the raw value in logs.
+            if not re.fullmatch(r"[A-Za-z0-9_-]{43,128}", raw_invitation):
+                raise HTTPException(status_code=400, detail="Invitation could not be accepted.")
+            try:
+                correlation_id = request.headers.get("x-request-id", "")
+                correlation_id = correlation_id[:100] if re.fullmatch(r"[A-Za-z0-9_.:-]{1,100}", correlation_id) else None
+                SupabaseOrganizationMembershipRepository(supabase).accept_invitation(
+                    token_digest=hashlib.sha256(raw_invitation.encode("ascii")).hexdigest(),
+                    auth_user_id=user_id,
+                    correlation_id=correlation_id,
+                )
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail="Invitation could not be accepted. Check the link and invited account.") from exc
+        user_info = resolve_membership_context(supabase, user_id)
+        return {
+            "access_token": auth_result["access_token"],
+            "token_type": "bearer",
+            "user": user_info,
+        }
+
     user_info = None
     access_token = None
 
@@ -374,15 +513,28 @@ def login(credentials: UserLogin, request: Request):
             full_name = user_meta.get("full_name") or email.split("@")[0].title()
             role = "viewer"
 
-            try:
-                user_record = supabase.table("users").select("*").eq("id", user_id).execute()
-                if user_record.data:
-                    database_role = user_record.data[0].get("role")
-                    if database_role in ("admin", "viewer"):
-                        role = database_role
-                    full_name = user_record.data[0].get("full_name", full_name)
-            except Exception:
-                pass
+            # Membership is authoritative in Supabase mode. Legacy
+            # development login reads only safe profile columns and never
+            # fetches hashed_password.
+            if not supabase_tokens_enabled():
+                try:
+                    user_record = (
+                        supabase.table("users")
+                        .select("id,email,full_name,role")
+                        .eq("id", user_id)
+                        .execute()
+                    )
+                    if user_record.data:
+                        database_role = user_record.data[0].get("role")
+                        try:
+                            normalized_role = normalize_role(database_role)
+                            if normalized_role in ("admin", "viewer"):
+                                role = normalized_role
+                        except ValueError:
+                            pass
+                        full_name = user_record.data[0].get("full_name") or full_name
+                except Exception:
+                    pass
 
             user_info = {
                 "id": user_id,
@@ -394,7 +546,7 @@ def login(credentials: UserLogin, request: Request):
         logger.debug("Supabase sign in failed or unavailable: %s", exc)
 
     # 2. Local accounts fallback (development, tests, demo)
-    if not user_info:
+    if not user_info and not supabase_tokens_enabled():
         local_user = get_local_user(email)
         if local_user and verify_password(password, local_user["password_hash"]):
             user_info = {
@@ -426,6 +578,48 @@ def login(credentials: UserLogin, request: Request):
     }
 
 
+@app.post("/auth/accept-invitation")
+def accept_organization_invitation(
+    payload: InvitationAccept,
+    request: Request,
+    authorization: Optional[str] = Header(default=None),
+):
+    """Accept an invitation using a verified Supabase Auth JWT.
+
+    This route is exempt from the middleware's membership lookup only because
+    invitees do not have a membership yet. It validates the signed JWT itself;
+    the audited database RPC then checks the confirmed Auth email against the
+    invitation and consumes the one-time digest atomically.
+    """
+    if not supabase_tokens_enabled():
+        raise HTTPException(status_code=503, detail="Invitation acceptance requires Supabase authentication.")
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Authentication required.", headers={"WWW-Authenticate": "Bearer"})
+    access_token = authorization.split(" ", 1)[1].strip()
+    try:
+        claims = validate_supabase_access_token(access_token)
+    except SupabaseTokenError as exc:
+        raise HTTPException(status_code=401, detail="Could not validate credentials.", headers={"WWW-Authenticate": "Bearer"}) from exc
+    auth_user_id = claims.get("sub")
+    raw_invitation = payload.invitation_token.strip()
+    if not isinstance(auth_user_id, str) or not auth_user_id.strip() or not re.fullmatch(r"[A-Za-z0-9_-]{43,128}", raw_invitation):
+        raise HTTPException(status_code=400, detail="Invitation could not be accepted.")
+    try:
+        request_id = request.headers.get("x-request-id", "")
+        request_id = request_id[:100] if re.fullmatch(r"[A-Za-z0-9_.:-]{1,100}", request_id) else None
+        SupabaseOrganizationMembershipRepository(supabase).accept_invitation(
+            token_digest=hashlib.sha256(raw_invitation.encode("ascii")).hexdigest(),
+            auth_user_id=auth_user_id,
+            correlation_id=request_id,
+        )
+        user_info = resolve_membership_context(supabase, auth_user_id)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Invitation could not be accepted. Check the link and signed-in account.") from exc
+    return {"message": "Invitation accepted.", "user": user_info}
+
+
 @app.post(
     "/auth/register",
     response_model=TokenResponse,
@@ -442,6 +636,12 @@ def register(user_data: UserRegister, request: Request):
             detail="Too many registration attempts. Please try again shortly.",
         )
 
+    if supabase_tokens_enabled():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Production onboarding requires an approved organization invitation.",
+        )
+
     email = user_data.email.strip().lower()
     password = user_data.password
     role = "viewer"
@@ -456,21 +656,17 @@ def register(user_data: UserRegister, request: Request):
     user_info = None
     access_token = None
 
-    # 1. Attempt Supabase Auth registration
+    # 1. Attempt Supabase Auth registration through a stateless HTTP helper so
+    # the shared service-role database client's Auth session cannot be changed.
     try:
-        auth_response = supabase.auth.sign_up({
-            "email": email,
-            "password": password,
-            "options": {
-                "data": {
-                    "full_name": full_name,
-                    "role": role,
-                }
-            }
-        })
-        if auth_response and auth_response.user:
-            sb_user = auth_response.user
-            user_id = str(sb_user.id)
+        sb_user = supabase_auth_sign_up(email, password, full_name)
+        if sb_user:
+            user_id = str(sb_user.get("id", ""))
+            if not user_id:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Supabase created no usable identity; contact an administrator.",
+                )
             user_info = {
                 "id": user_id,
                 "email": email,
@@ -484,10 +680,22 @@ def register(user_data: UserRegister, request: Request):
                     "role": role,
                     "full_name": full_name,
                 }).execute()
-            except Exception:
-                pass
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail=(
+                        "Supabase identity was created, but profile setup failed. "
+                        "Contact an administrator before retrying."
+                    ),
+                ) from exc
+    except HTTPException:
+        raise
+    except SupabaseAuthError:
+        # Development may still use the explicitly non-production local
+        # account store when Supabase Auth is unavailable.
+        pass
     except Exception as exc:
-        logger.debug("Supabase sign up failed or unavailable: %s", exc)
+        logger.debug("Supabase sign up failed or unavailable.")
 
     # 2. Local fallback registration
     if not user_info:
@@ -537,17 +745,31 @@ def get_my_profile(current_user: CurrentUser = Depends(get_current_user)):
         "email": current_user.email,
         "role": current_user.role,
         "full_name": current_user.full_name,
+        "organization_id": current_user.organization_id,
+        "membership_id": current_user.membership_id,
+        "team_ids": list(current_user.team_ids),
+        "member_team_ids": list(current_user.member_team_ids),
     }
 
 
 @app.post("/auth/logout")
-def logout(current_user: CurrentUser = Depends(get_current_user)):
+def logout(
+    request: Request,
+    current_user: CurrentUser = Depends(get_current_user),
+):
     """Log out the current session."""
-    try:
-        supabase.auth.sign_out()
-    except Exception:
-        pass
-    return {"message": "Successfully logged out."}
+    if supabase_tokens_enabled():
+        authorization = request.headers.get("authorization", "")
+        access_token = authorization[7:].strip() if authorization.startswith("Bearer ") else ""
+        try:
+            supabase_session_sign_out(access_token)
+        except SupabaseAuthError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Supabase session revocation failed; the access token may remain valid until expiry.",
+            ) from exc
+        return {"message": "Supabase session revoked; the access token may remain valid until expiry."}
+    return {"message": "Logged out locally; the backend token remains valid until expiration."}
 
 
 @app.get(
@@ -556,8 +778,10 @@ def logout(current_user: CurrentUser = Depends(get_current_user)):
 )
 def list_users_endpoint(current_user: CurrentUser = Depends(require_admin)):
     """Admin endpoint to list system users."""
+    if current_user.organization_id:
+        return list_organization_profiles(supabase, current_user.organization_id)
     try:
-        response = supabase.table("users").select("*").execute()
+        response = supabase.table("users").select("id,email,role,full_name,created_at").execute()
         if response.data:
             return response.data
     except Exception:
@@ -2076,11 +2300,12 @@ def _backend_submit_projects(projects: list, source_id: str) -> dict:
 )
 def trigger_manual_truelancer_fetch(
     request_body: Optional[ManualTruelancerFetchRequest] = None,
-    current_user: CurrentUser = Depends(require_authenticated),
+    current_user: CurrentUser = Depends(require_admin),
 ):
     """
     Trigger a manual Truelancer scraping run using the existing pipeline and provider config.
-    Accessible to any authenticated user.
+    Restricted to administrators; production remains blocked until tenant-scoped
+    source approval and assignment behavior are implemented.
     """
     try:
         sources_response = supabase.table("sources").select("*").execute()
@@ -2129,8 +2354,13 @@ def trigger_manual_truelancer_fetch(
     resolved_provider = (
         request_body.provider
         if request_body and request_body.provider is not None
-        else os.getenv("SCRAPING_PROVIDER", "direct").strip().lower()
+        else os.getenv("SCRAPING_PROVIDER", "").strip().lower()
     )
+    if resolved_provider != "scraperapi" or not os.getenv("SCRAPER_API_KEY"):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Truelancer discovery is unavailable until ScraperAPI is configured.",
+        )
 
     try:
         pipeline_result = run_truelancer_pipeline(
@@ -2244,7 +2474,9 @@ def _execute_persisted_schedule(schedule_id: str):
         )
 
         start_url = _resolve_truelancer_start_url(source)
-        provider = os.getenv("SCRAPING_PROVIDER", "direct").strip().lower()
+        provider = os.getenv("SCRAPING_PROVIDER", "").strip().lower()
+        if provider != "scraperapi" or not os.getenv("SCRAPER_API_KEY"):
+            raise RuntimeError("Configured Truelancer provider is unavailable.")
         result = run_truelancer_pipeline(
             source_id=source_id,
             start_url=start_url,

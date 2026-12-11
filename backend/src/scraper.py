@@ -17,12 +17,17 @@ from src.extraction_schema import (
     save_projects_csv,
     save_projects_json,
 )
+from src.project_validator import validate_project
 from src.supabase_mapper import map_project_to_supabase
 from src.truelancer_parser import (
+    canonicalize_url,
     parse_truelancer_html,
     parse_truelancer_json,
 )
-from src.scraperapi_provider import fetch_page_via_scraperapi
+from src.scraperapi_provider import (
+    ScraperAPIConfigError,
+    fetch_page_via_scraperapi,
+)
 
 
 # ============================================================
@@ -611,6 +616,25 @@ def send_projects_to_api(
             continue
 
         try:
+            validation_target = ExtractedProject(
+                **{
+                    **project.to_dict(),
+                    "posted_date": (
+                        None
+                        if project.posted_date == NOT_SPECIFIED
+                        else project.posted_date
+                    ),
+                    "deadline": (
+                        None
+                        if project.deadline == NOT_SPECIFIED
+                        else project.deadline
+                    ),
+                }
+            )
+            validation_errors = validate_project(validation_target)
+            if validation_errors:
+                raise ValueError("; ".join(validation_errors))
+
             payload = map_project_to_supabase(project, source_id)
 
             is_duplicate, duplicate_reason = deduplicator.is_duplicate(
@@ -771,20 +795,22 @@ def validate_pagination_url(
 
 def _parse_truelancer_response(
     response_text: str,
+    *,
+    metrics: dict[str, int] | None = None,
 ) -> list[ExtractedProject]:
     """Choose the correct parser for a Truelancer HTML or JSON response."""
     try:
         data = json.loads(response_text)
 
     except json.JSONDecodeError:
-        return parse_truelancer_html(response_text)
+        return parse_truelancer_html(response_text, metrics=metrics)
 
     if not isinstance(data, dict) or not isinstance(data.get("projects"), dict):
         raise ValueError(
             "Unexpected Truelancer JSON response structure."
         )
 
-    return parse_truelancer_json(data)
+    return parse_truelancer_json(data, metrics=metrics)
 
 
 def resolve_page_fetcher(
@@ -798,18 +824,22 @@ def resolve_page_fetcher(
     if fetcher is not None:
         return fetcher
 
-    selected_provider = (
-        provider
-        if provider is not None
-        else os.getenv("SCRAPING_PROVIDER", "direct")
-    )
+    # Truelancer discovery is provider-only. Tests may inject a deterministic
+    # fetcher above; a production call without provider configuration must not
+    # fall back to the local HTTP client.
+    selected_provider = provider if provider is not None else os.getenv("SCRAPING_PROVIDER", "")
 
     selected_provider = selected_provider.strip().lower()
 
+    if not selected_provider:
+        raise ValueError("SCRAPING_PROVIDER=scraperapi is required for Truelancer discovery.")
+
     if selected_provider in ("direct", "requests"):
-        return fetch_page
+        raise ValueError("Direct HTTP is not an approved Truelancer discovery provider.")
 
     if selected_provider in ("scraperapi", "scraper_api", "scraper-api"):
+        if not (scraperapi_key or os.getenv("SCRAPER_API_KEY", "").strip()):
+            raise ScraperAPIConfigError("SCRAPER_API_KEY is required for Truelancer discovery.")
         return partial(
             fetch_page_via_scraperapi,
             api_key=scraperapi_key,
@@ -832,6 +862,7 @@ def scrape_truelancer_pages(
     scraperapi_key: Optional[str] = None,
     render_js: bool = False,
     country_code: Optional[str] = None,
+    metrics: dict[str, int] | None = None,
 ) -> list[ExtractedProject]:
     """Fetch and parse multiple Truelancer HTML or JSON pages."""
     if max_pages < 1:
@@ -856,8 +887,14 @@ def scrape_truelancer_pages(
     current_url = start_url
     projects = []
     seen_urls = set()
+    visited_page_urls = set()
 
     for page_number in range(max_pages):
+        if current_url in visited_page_urls:
+            print("[INFO] Pagination stopped to avoid revisiting a page URL.")
+            break
+        visited_page_urls.add(current_url)
+
         if page_number > 0 and min_request_interval > 0:
             sleep_function(min_request_interval)
 
@@ -868,16 +905,23 @@ def scrape_truelancer_pages(
 
         response_text = fetch_page_function(current_url)
 
-        page_projects = _parse_truelancer_response(response_text)
+        page_projects = _parse_truelancer_response(response_text, metrics=metrics)
 
         for project in page_projects:
             project_url = project.original_url
+            dedup_key = (
+                canonicalize_url(project_url) or project_url
+                if project_url
+                else None
+            )
 
-            if project_url and project_url in seen_urls:
+            if dedup_key and dedup_key in seen_urls:
+                if metrics is not None:
+                    metrics["skipped_duplicate_in_batch"] = metrics.get("skipped_duplicate_in_batch", 0) + 1
                 continue
 
-            if project_url:
-                seen_urls.add(project_url)
+            if dedup_key:
+                seen_urls.add(dedup_key)
 
             projects.append(project)
 
