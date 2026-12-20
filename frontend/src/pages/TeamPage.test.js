@@ -31,16 +31,18 @@ test('Admin can create a manual invitation without an email-send action', async 
   await waitFor(() => expect(api.post).toHaveBeenCalledWith('/teams/invitations', {
     email: 'new@example.test', role: 'viewer',
   }));
-  expect(await screen.findByText(/no email was sent/i)).toBeInTheDocument();
+  expect(await screen.findByText(/email delivery was not confirmed/i)).toBeInTheDocument();
   expect(screen.getByLabelText('One-time invitation link')).toHaveValue(`${window.location.origin}/#invite=${'a'.repeat(43)}`);
 });
 
-function persistentTeamApi({ teamManagerInvitationsEnabled = false } = {}) {
+function persistentTeamApi({ teamManagerInvitationsEnabled = false, multiAdminEnabled = false, invitationEmailAvailable = false } = {}) {
   const directory = {
     teams: [{ id: 'team-1', name: 'Engineering', status: 'active' }],
     memberships: [],
     writes_enabled: true,
     team_manager_invitations_enabled: teamManagerInvitationsEnabled,
+    multi_admin_enabled: multiAdminEnabled,
+    invitation_email_available: invitationEmailAvailable,
   };
   const member = { membership_id: 'membership-1', user_id: 'user-1', email: 'employee@example.test', full_name: 'Employee', role: 'employee', status: 'active' };
   return {
@@ -73,7 +75,40 @@ test('Admin can issue a Team Manager invitation bound to a selected active team 
   await waitFor(() => expect(api.post).toHaveBeenCalledWith('/teams/invitations', {
     email: 'manager@example.test', role: 'team_manager', team_id: 'team-1',
   }));
-  expect(await screen.findByText(/no email was sent/i)).toBeInTheDocument();
+  expect(await screen.findByText(/email delivery was not confirmed/i)).toBeInTheDocument();
+});
+
+test('Admin role invitation is available only when the backend advertises reviewed multi-Admin support', async () => {
+  const api = persistentTeamApi({ multiAdminEnabled: true });
+  render(<TeamPage api={api} currentUser={{ role: 'admin' }} />);
+  fireEvent.change(await screen.findByLabelText('Email address'), { target: { value: 'admin@example.test' } });
+  const role = screen.getByLabelText('Organization role');
+  expect(within(role).getByRole('option', { name: 'Admin' })).toBeInTheDocument();
+  fireEvent.change(role, { target: { value: 'admin' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Create invitation' }));
+  await waitFor(() => expect(api.post).toHaveBeenCalledWith('/teams/invitations', {
+    email: 'admin@example.test', role: 'admin',
+  }));
+});
+
+test('Admin role changes are exposed only after migration capability confirmation', async () => {
+  const api = persistentTeamApi({ multiAdminEnabled: true });
+  const member = { membership_id: 'membership-1', user_id: 'user-1', email: 'employee@example.test', full_name: 'Employee', role: 'employee', status: 'active' };
+  api.get.mockImplementation(async (path) => {
+    if (path === '/teams/my-membership') return { organization_id: 'org-1', role: 'admin', managed_team_ids: [], member_team_ids: [], accessible_teams: [] };
+    if (path === '/teams/memberships') return [member];
+    if (path === '/teams/invitations' || path === '/teams/workforce') return [];
+    if (path === '/teams/manage') return { teams: [], memberships: [], writes_enabled: false, multi_admin_enabled: true };
+    throw new Error(`Unexpected GET ${path}`);
+  });
+  render(<TeamPage api={api} currentUser={{ role: 'admin' }} />);
+  const role = await screen.findByLabelText('Role for employee@example.test');
+  expect(within(role).getByRole('option', { name: 'Admin' })).toBeInTheDocument();
+  fireEvent.change(role, { target: { value: 'admin' } });
+  fireEvent.click(within(role.closest('tr')).getByRole('button', { name: 'Save' }));
+  await waitFor(() => expect(api.patch).toHaveBeenCalledWith('/teams/memberships/membership-1', {
+    role: 'admin', status: 'active',
+  }));
 });
 
 test('Admin can change a non-Admin membership only to a role with supported access', async () => {

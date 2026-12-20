@@ -68,12 +68,12 @@ def test_invalid_recipient_is_rejected_before_provider_call(recipient):
     assert calls == []
 
 
-def test_provider_rejection_is_sanitized_and_never_retried():
+def test_permanent_provider_rejection_is_sanitized_and_not_retried():
     calls = []
 
     def post(*_args, **_kwargs):
         calls.append(True)
-        return SimpleNamespace(status_code=429, json=lambda: {"message": "synthetic-secret rejected"})
+        return SimpleNamespace(status_code=422, json=lambda: {"message": "synthetic-secret rejected"})
 
     adapter = ResendEmailDeliveryAdapter(api_key="synthetic-secret", from_email="team@example.test", post=post)
     with pytest.raises(ProviderUnavailable) as error:
@@ -82,6 +82,27 @@ def test_provider_rejection_is_sanitized_and_never_retried():
     assert str(error.value) == "The email provider rejected the message."
     assert "synthetic-secret" not in str(error.value)
     assert calls == [True]
+
+
+def test_transient_provider_failure_retries_once_with_same_idempotency_key():
+    calls = []
+
+    def post(_url, **kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            return SimpleNamespace(status_code=503, json=lambda: {})
+        return SimpleNamespace(status_code=200, json=lambda: {"id": "provider-message-2"})
+
+    adapter = ResendEmailDeliveryAdapter(
+        api_key="synthetic-secret", from_email="team@example.test", max_attempts=2, post=post,
+    )
+    result = adapter.send(
+        recipient="verified@example.test", subject="Synthetic", body="Test",
+        metadata={"idempotency_key": "synthetic-stable-key-456"},
+    )
+    assert result.external_message_id == "provider-message-2"
+    assert len(calls) == 2
+    assert {call["headers"]["Idempotency-Key"] for call in calls} == {"synthetic-stable-key-456"}
 
 
 def test_provider_timeout_and_unverified_success_response_remain_fail_closed():

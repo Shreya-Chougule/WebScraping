@@ -15,6 +15,7 @@ Covers:
 import sys
 import hashlib
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI
@@ -192,6 +193,97 @@ def test_admin_role_change_uses_audited_membership_repository(monkeypatch):
     assert response.json() == {"membership_id": "target-membership", "role": "employee", "status": "suspended"}
     assert calls[0]["context"].organization_id == "org-1"
     assert calls[0]["membership_id"] == "target-membership"
+
+
+def test_admin_invitation_is_blocked_until_multi_admin_migration_gate(monkeypatch):
+    admin = TrustedBusinessContext(
+        user_id="admin-id", organization_id="org-1", membership_id="membership-1",
+        role="admin", team_ids=frozenset(), organization_team_ids=frozenset(),
+    )
+    monkeypatch.setenv("MULTI_ADMIN_MANAGEMENT_ENABLED", "false")
+    app = FastAPI()
+    app.include_router(teams_router)
+    app.dependency_overrides[teams_router_module._get_trusted_context] = lambda: admin
+    monkeypatch.setattr(teams_router_module, "_membership_repository", lambda: pytest.fail("Must reject before persistence."))
+
+    response = TestClient(app).post(
+        "/teams/invitations", json={"email": "admin@example.test", "role": "admin"}
+    )
+    assert response.status_code == 409
+    assert "reviewed database migration" in response.json()["detail"]
+
+
+def test_multi_admin_invitation_can_report_provider_acceptance_without_claiming_inbox_delivery(monkeypatch):
+    admin = TrustedBusinessContext(
+        user_id="admin-id", organization_id="org-1", membership_id="membership-1",
+        role="admin", team_ids=frozenset(), organization_team_ids=frozenset(),
+    )
+    created = []
+    recorded = []
+
+    class FakeRepository:
+        def create_invitation(self, **kwargs):
+            created.append(kwargs)
+            return "invitation-id"
+
+        def organization_name(self, organization_id):
+            assert organization_id == "org-1"
+            return "Synthetic Organization"
+
+        def record_invitation_delivery(self, **kwargs):
+            recorded.append(kwargs)
+            return "invitation-id"
+
+    class FakeEmailService:
+        def send_invitation(self, **kwargs):
+            assert kwargs["recipient"] == "admin@example.test"
+            assert kwargs["organization_id"] == "org-1"
+            assert len(kwargs["token"]) == 43
+            return SimpleNamespace(status="accepted", provider_reference="synthetic-provider-ref")
+
+    monkeypatch.setenv("MULTI_ADMIN_MANAGEMENT_ENABLED", "true")
+    monkeypatch.setattr(teams_router_module, "_membership_repository", lambda: FakeRepository())
+    monkeypatch.setattr(teams_router_module, "_invitation_email_service", lambda: FakeEmailService())
+    app = FastAPI()
+    app.include_router(teams_router)
+    app.dependency_overrides[teams_router_module._get_trusted_context] = lambda: admin
+    response = TestClient(app).post(
+        "/teams/invitations", json={"email": "Admin@Example.test", "role": "admin"}
+    )
+    assert response.status_code == 201
+    body = response.json()
+    assert body["delivery"] == "accepted"
+    assert body["provider_reference"] == "synthetic-provider-ref"
+    assert "inbox" not in body["delivery"]
+    assert created[0]["role"] == "admin"
+    assert created[0]["token_digest"] == hashlib.sha256(body["invitation_token"].encode("ascii")).hexdigest()
+    assert body["invitation_token"] not in created[0]["token_digest"]
+    assert recorded[0]["delivery_status"] == "accepted"
+    assert recorded[0]["provider_reference"] == "synthetic-provider-ref"
+
+
+def test_last_active_admin_change_returns_conflict(monkeypatch):
+    admin = TrustedBusinessContext(
+        user_id="admin-id", organization_id="org-1", membership_id="membership-1",
+        role="admin", team_ids=frozenset(), organization_team_ids=frozenset(),
+    )
+
+    class FakeRepository:
+        def change_membership(self, **_kwargs):
+            from backend.organization_membership import LastActiveAdministratorError
+            raise LastActiveAdministratorError("At least one active organization administrator must remain.")
+
+    monkeypatch.setenv("MULTI_ADMIN_MANAGEMENT_ENABLED", "true")
+    monkeypatch.setattr(teams_router_module, "_membership_repository", lambda: FakeRepository())
+    app = FastAPI()
+    app.include_router(teams_router)
+    app.dependency_overrides[teams_router_module._get_trusted_context] = lambda: admin
+
+    response = TestClient(app).patch(
+        "/teams/memberships/membership-1", json={"role": "admin", "status": "suspended"}
+    )
+    assert response.status_code == 409
+    assert "at least one active" in response.json()["detail"].lower()
 
 
 def test_team_manager_invitation_requires_reviewed_gate_and_team_scope(monkeypatch):

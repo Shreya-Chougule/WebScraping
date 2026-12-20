@@ -28,6 +28,10 @@ from .models import (
 class ProviderUnavailable(RuntimeError):
     """A required authoritative provider is missing or unavailable."""
 
+    def __init__(self, message: str, *, retryable: bool = False) -> None:
+        super().__init__(message)
+        self.retryable = retryable
+
 
 class ResendEmailDeliveryAdapter:
     """Server-side Resend adapter with one-shot, idempotent provider requests.
@@ -41,14 +45,16 @@ class ResendEmailDeliveryAdapter:
     supports_idempotency = True
     _EMAIL = re.compile(r"^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$")
 
-    def __init__(self, *, api_key: str, from_email: str, timeout: float = 12.0, post=None) -> None:
-        if not api_key or not from_email or not 2 <= timeout <= 30:
+    def __init__(self, *, api_key: str, from_email: str, timeout: float = 12.0,
+                 max_attempts: int = 2, post=None) -> None:
+        if not api_key or not from_email or not 2 <= timeout <= 30 or not 1 <= max_attempts <= 2:
             raise ValueError("A valid server email provider configuration is required.")
         if not self._EMAIL.fullmatch(from_email.strip()):
             raise ValueError("A valid configured sender address is required.")
         self._api_key = api_key
         self._from_email = from_email.strip()
         self._timeout = timeout
+        self._max_attempts = max_attempts
         self._post = post or requests.post
 
     def send(self, *, recipient: str, subject: str | None, body: str,
@@ -59,17 +65,29 @@ class ResendEmailDeliveryAdapter:
             raise ProviderUnavailable("The verified email payload is incomplete.")
         if not 8 <= len(idempotency_key) <= 200:
             raise ProviderUnavailable("A stable delivery idempotency key is required.")
-        try:
-            response = self._post(
-                "https://api.resend.com/emails",
-                headers={"Authorization": f"Bearer {self._api_key}", "Idempotency-Key": idempotency_key},
-                json={"from": self._from_email, "to": [recipient], "subject": subject, "text": body},
-                timeout=self._timeout,
-            )
-        except requests.RequestException as exc:
-            raise ProviderUnavailable("The email provider did not confirm acceptance.") from exc
-        if not 200 <= int(getattr(response, "status_code", 0)) < 300:
+        response = None
+        for attempt in range(self._max_attempts):
+            try:
+                response = self._post(
+                    "https://api.resend.com/emails",
+                    headers={"Authorization": f"Bearer {self._api_key}", "Idempotency-Key": idempotency_key},
+                    json={"from": self._from_email, "to": [recipient], "subject": subject, "text": body},
+                    timeout=self._timeout,
+                )
+            except requests.RequestException as exc:
+                if attempt + 1 < self._max_attempts:
+                    continue
+                raise ProviderUnavailable("The email provider did not confirm acceptance.", retryable=True) from exc
+            response_status = int(getattr(response, "status_code", 0))
+            if 200 <= response_status < 300:
+                break
+            if response_status == 429 or response_status >= 500:
+                if attempt + 1 < self._max_attempts:
+                    continue
+                raise ProviderUnavailable("The email provider did not confirm acceptance.", retryable=True)
             raise ProviderUnavailable("The email provider rejected the message.")
+        if response is None:
+            raise ProviderUnavailable("The email provider did not confirm acceptance.", retryable=True)
         try:
             payload = response.json()
         except (ValueError, AttributeError) as exc:
@@ -95,7 +113,16 @@ def configured_email_delivery_adapters(environ: Mapping[str, str] | None = None)
     from_email = str(values.get("RESEND_FROM_EMAIL", "")).strip()
     if not api_key or not from_email:
         return {}
-    return {CommunicationChannel.EMAIL: ResendEmailDeliveryAdapter(api_key=api_key, from_email=from_email)}
+    try:
+        timeout = float(values.get("EMAIL_DELIVERY_TIMEOUT_SECONDS", "12"))
+        max_attempts = int(values.get("EMAIL_DELIVERY_MAX_ATTEMPTS", "2"))
+    except (TypeError, ValueError):
+        return {}
+    if not 2 <= timeout <= 30 or not 1 <= max_attempts <= 2:
+        return {}
+    return {CommunicationChannel.EMAIL: ResendEmailDeliveryAdapter(
+        api_key=api_key, from_email=from_email, timeout=timeout, max_attempts=max_attempts,
+    )}
 
 
 class ActiveMembershipDirectory(Protocol):

@@ -13,6 +13,7 @@ from backend.src.agent.automation import (
 )
 from backend.src.agent.automation_actions import AgentAutomationActions
 from backend.src.agent.registry import AutomationChangeInput, AutomationHistoryInput, AutomationScheduleInput
+from backend.src.business_ops.context import TrustedBusinessContext
 
 
 class _Response:
@@ -111,6 +112,83 @@ def test_repository_sends_only_trusted_tenant_and_actor_arguments():
     assert payload["p_organization_id"] == "org-from-context"
     assert payload["p_actor_id"] == "actor-from-context"
     assert "organization_id" not in payload and "actor_id" not in payload
+
+
+def test_completed_workflow_publishes_durable_outbox_and_actual_recipient_summary(monkeypatch):
+    monkeypatch.setenv("INTERNAL_NOTIFICATION_EMAIL_ENABLED", "false")
+    monkeypatch.setenv("EXTERNAL_EMAIL_DISPATCH_ENABLED", "false")
+    class FilterTable:
+        def __init__(self, client, name):
+            self.client, self.name, self.filters = client, name, []
+        def select(self, *_args, **_kwargs): return self
+        def eq(self, column, value): self.filters.append((column, value)); return self
+        def limit(self, *_args): return self
+        def execute(self):
+            rows = self.client.tables.get(self.name, [])
+            for column, value in self.filters:
+                rows = [row for row in rows if row.get(column) == value]
+            return _Response(rows)
+
+    class CompletionClient:
+        def __init__(self):
+            self.calls = []
+            self.tables = {
+                "agent_workflows": [{
+                    "id": "workflow-1", "organization_id": "org-1",
+                    "requester_user_id": "actor-1", "status": "completed",
+                }],
+                "agent_workflow_steps": [
+                    {"organization_id": "org-1", "workflow_id": "workflow-1", "status": "completed"},
+                    {"organization_id": "org-1", "workflow_id": "workflow-1", "status": "skipped"},
+                ],
+            }
+        def rpc(self, name, payload):
+            self.calls.append((name, payload))
+            result = "event-id" if name == "create_business_notification" else True
+            return _Query(result)
+        def table(self, name): return FilterTable(self, name)
+
+    client = CompletionClient()
+    repository = AutomationRepository(client)
+    context = TrustedBusinessContext(
+        user_id="actor-1", organization_id="org-1", membership_id="membership-1",
+        role="admin", team_ids=frozenset(),
+    )
+
+    repository.publish_workflow_completed(context, "workflow-1")
+
+    assert client.calls[0][0] == "emit_agent_automation_event"
+    assert client.calls[0][1]["p_organization_id"] == "org-1"
+    summary_call = next(item for item in client.calls if item[0] == "create_business_notification")
+    assert summary_call[1]["p_recipient_ids"] == ["actor-1"]
+    assert summary_call[1]["p_category"] == "workflow_summary"
+    assert "1 step(s) completed, 1 skipped, and 0 failed" in summary_call[1]["p_payload"]["message"]
+
+
+def test_workflow_summary_is_not_sent_for_cross_tenant_or_noncompleted_rows():
+    class FilterTable:
+        def __init__(self, data): self.data = data
+        def select(self, *_args, **_kwargs): return self
+        def eq(self, *_args): return self
+        def limit(self, *_args): return self
+        def execute(self): return _Response(self.data)
+
+    class CompletionClient:
+        def __init__(self): self.calls = []
+        def rpc(self, name, payload): self.calls.append((name, payload)); return _Query(True)
+        def table(self, name):
+            return FilterTable([{
+                "id": "workflow-1", "organization_id": "org-other",
+                "requester_user_id": "actor-1", "status": "completed",
+            }]) if name == "agent_workflows" else FilterTable([])
+
+    client = CompletionClient()
+    context = TrustedBusinessContext(
+        user_id="actor-1", organization_id="org-1", membership_id="membership-1",
+        role="admin", team_ids=frozenset(),
+    )
+    AutomationRepository(client).publish_workflow_completed(context, "workflow-1")
+    assert [name for name, _ in client.calls] == ["emit_agent_automation_event"]
 
 
 def test_worker_fails_closed_without_process_opt_in(monkeypatch):

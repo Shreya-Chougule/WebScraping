@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import uuid
+import os
 from typing import Any, Mapping
 
 from .authorization import require_context
 from .context import TrustedBusinessContext
+from .email_delivery import EmailDeliveryService
 
 
 class NotificationPersistenceUnavailable(RuntimeError):
@@ -89,7 +91,8 @@ class ContextBoundSupabaseNotifications:
         if organization_id != self.organization_id or not event_kind:
             raise PermissionError("Notification organization and event must come from trusted dispatch context.")
         if event_kind not in {"assignment", "assignment_queue", "reassignment", "follow_up",
-                              "reminder", "escalation", "chat_escalation", "deal_update", "pricing_approval", "proposal"}:
+                              "reminder", "escalation", "chat_escalation", "deal_update", "pricing_approval", "proposal",
+                              "qualification_review", "workflow_summary"}:
             raise ValueError("Unsupported notification event kind.")
         event_key = idempotency_key or str(uuid.uuid4())
         # Dispatcher is invoked once per authorized recipient, so scope its key
@@ -110,15 +113,72 @@ class ContextBoundSupabaseNotifications:
             }).execute()
             if getattr(response, "error", None) is not None or getattr(response, "data", None) is None:
                 raise RuntimeError("notification RPC failed")
+            raw_event = getattr(response, "data", None)
+            if isinstance(raw_event, list) and len(raw_event) == 1:
+                raw_event = raw_event[0]
+            if isinstance(raw_event, dict):
+                raw_event = raw_event.get("id") or raw_event.get("event_id")
+            if raw_event:
+                try:
+                    self._deliver_internal_email(
+                        event_id=str(raw_event), event_key=event_key,
+                        recipient_user_id=recipient_user_id, title=title, message=message,
+                    )
+                except Exception:
+                    # Supplementary email cannot invalidate the in-app event.
+                    pass
         except Exception as exc:
             raise NotificationPersistenceUnavailable("Tenant-scoped notification creation failed.") from exc
+
+    def _deliver_internal_email(self, *, event_id: str, event_key: str,
+                                recipient_user_id: str, title: str, message: str) -> None:
+        """Supplement the durable in-app event with explicitly opted-in email."""
+        service = EmailDeliveryService.configured(gate="INTERNAL_NOTIFICATION_EMAIL_ENABLED")
+        if service is None:
+            return
+        status = "skipped"
+        provider_reference = None
+        try:
+            preference = self._client.rpc("get_own_organization_email_preference", {
+                "p_organization_id": self.organization_id,
+                "p_user_id": recipient_user_id,
+            }).execute()
+            if getattr(preference, "error", None) is not None or getattr(preference, "data", None) is not True:
+                return
+            profiles = self._data(self._client.table("users").select("id,email")
+                                  .eq("id", recipient_user_id).limit(1).execute())
+            if len(profiles) == 1 and profiles[0].get("id") == recipient_user_id:
+                outcome = service.send_internal_notification(
+                    recipient=profiles[0].get("email") if isinstance(profiles[0].get("email"), str) else "",
+                    title=title, message=message, event_key=event_key,
+                )
+                status = "accepted" if outcome.status == "accepted" else "failed"
+                provider_reference = outcome.provider_reference
+        except Exception:
+            status = "failed"
+        try:
+            self._client.rpc("record_business_notification_email_delivery", {
+                "p_organization_id": self.organization_id,
+                "p_actor_user_id": self.context.user_id,
+                "p_event_id": event_id,
+                "p_recipient_user_id": recipient_user_id,
+                "p_delivery_status": status,
+                "p_provider_reference": provider_reference,
+            }).execute()
+        except Exception:
+            # Internal email status is supplementary; in-app persistence remains.
+            return
 
     def list_for_current_user(self, *, limit: int = 50, offset: int = 0,
                               unread_only: bool = False) -> list[dict[str, Any]]:
         if not 1 <= limit <= 200 or offset < 0:
             raise ValueError("Invalid notification page window.")
+        receipt_columns = "organization_id,event_id,user_id,read_at,created_at"
+        if (os.getenv("MULTI_ADMIN_MANAGEMENT_ENABLED", "false").strip().casefold() == "true"
+                or os.getenv("INTERNAL_NOTIFICATION_EMAIL_ENABLED", "false").strip().casefold() == "true"):
+            receipt_columns += ",email_delivery_status,email_delivery_attempts"
         query = self._client.table("business_notification_recipients").select(
-            "organization_id,event_id,user_id,read_at,created_at"
+            receipt_columns
         ).eq("organization_id", self.organization_id).eq("user_id", self.context.user_id)
         if unread_only:
             query = query.is_("read_at", "null")
@@ -143,11 +203,34 @@ class ContextBoundSupabaseNotifications:
                 continue
             payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
             result.append({**event, **payload, "recipient_user_id": self.context.user_id,
-                           "read_at": receipt.get("read_at")})
+                           "read_at": receipt.get("read_at"),
+                           "email_delivery_status": receipt.get("email_delivery_status", "not_requested"),
+                           "email_delivery_attempts": receipt.get("email_delivery_attempts", 0)})
         return result
 
     def unread_count(self) -> int:
         return self.total_count(unread_only=True)
+
+    def email_notifications_enabled(self) -> bool:
+        response = self._client.rpc("get_own_organization_email_preference", {
+            "p_organization_id": self.organization_id,
+            "p_user_id": self.context.user_id,
+        }).execute()
+        if getattr(response, "error", None) is not None or not isinstance(getattr(response, "data", None), bool):
+            raise NotificationPersistenceUnavailable("Email notification preference is unavailable.")
+        return response.data
+
+    def set_email_notifications_enabled(self, enabled: bool) -> bool:
+        if not isinstance(enabled, bool):
+            raise ValueError("Email notification preference must be boolean.")
+        response = self._client.rpc("set_own_organization_email_preference", {
+            "p_organization_id": self.organization_id,
+            "p_user_id": self.context.user_id,
+            "p_enabled": enabled,
+        }).execute()
+        if getattr(response, "error", None) is not None or getattr(response, "data", None) is not enabled:
+            raise NotificationPersistenceUnavailable("Email notification preference could not be saved.")
+        return enabled
 
     def total_count(self, *, unread_only: bool = False) -> int:
         query = self._client.table("business_notification_recipients").select(

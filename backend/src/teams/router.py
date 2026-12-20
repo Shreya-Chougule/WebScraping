@@ -61,12 +61,12 @@ class TeamMembershipResponse(BaseModel):
 
 class InvitationCreate(BaseModel):
     email: str = Field(min_length=3, max_length=254)
-    role: Literal["employee", "team_manager", "viewer"]
+    role: Literal["admin", "employee", "team_manager", "viewer"]
     team_id: UUID | None = None
 
 
 class MembershipChange(BaseModel):
-    role: Literal["employee", "team_manager", "viewer"]
+    role: Literal["admin", "employee", "team_manager", "viewer"]
     status: Literal["active", "inactive", "suspended"]
 
 
@@ -109,6 +109,8 @@ class InvitationAdminRecord(BaseModel):
     expires_at: str | None = None
     created_at: str | None = None
     team_id: str | None = None
+    email_delivery_status: str = "manual_pending"
+    email_delivery_attempts: int = 0
 
 
 class WorkforceRecord(BaseModel):
@@ -156,6 +158,21 @@ def _workforce_skills_enabled() -> bool:
 def _team_manager_invitations_enabled() -> bool:
     import os
     return os.getenv("TEAM_MANAGER_INVITATION_WORKFLOW_ENABLED", "false").strip().lower() == "true"
+
+
+def _multi_admin_enabled() -> bool:
+    import os
+    return os.getenv("MULTI_ADMIN_MANAGEMENT_ENABLED", "false").strip().lower() == "true"
+
+
+def _invitation_email_service():
+    if not _multi_admin_enabled():
+        return None
+    try:
+        from ..business_ops.email_delivery import EmailDeliveryService
+        return EmailDeliveryService.configured(gate="INVITATION_EMAIL_DELIVERY_ENABLED")
+    except Exception:
+        return None
 
 
 def _membership_repository():
@@ -255,6 +272,8 @@ def list_team_management_directory(ctx: TrustedBusinessContext = Depends(_get_tr
         result = _team_management_repository().admin_directory(ctx)
         result["writes_enabled"] = _team_writes_enabled()
         result["team_manager_invitations_enabled"] = _team_manager_invitations_enabled()
+        result["multi_admin_enabled"] = _multi_admin_enabled()
+        result["invitation_email_available"] = _invitation_email_service() is not None
         return result
     except HTTPException:
         raise
@@ -361,12 +380,10 @@ def create_invitation(
     ctx: TrustedBusinessContext = Depends(_get_trusted_context),
     request_id: str | None = Header(default=None, alias="X-Request-ID"),
 ):
-    """Create a seven-day invitation and reveal its capability once to Admin.
-
-    No email is sent. The raw token exists only in this response; the database
-    receives its SHA-256 digest through the audited transactional RPC.
-    """
+    """Create an audited seven-day invitation and optionally deliver its link."""
     _require_admin(ctx)
+    if payload.role == "admin" and not _multi_admin_enabled():
+        raise HTTPException(status_code=409, detail="Multi-Admin management is unavailable until its reviewed database migration is activated.")
     if payload.role == "team_manager":
         if not _team_manager_invitations_enabled():
             raise HTTPException(status_code=409, detail="Team Manager invitations are paused until the reviewed database migration is activated.")
@@ -395,6 +412,30 @@ def create_invitation(
     except Exception as exc:
         # Database/provider error strings may contain sensitive request data.
         raise HTTPException(status_code=503, detail="The invitation could not be created.") from exc
+    delivery = "manual_copy"
+    provider_reference = None
+    email_service = _invitation_email_service()
+    if email_service is not None:
+        try:
+            organization_name = repository.organization_name(ctx.organization_id)
+            if not organization_name:
+                delivery = "failed"
+            else:
+                outcome = email_service.send_invitation(
+                    recipient=email, organization_name=organization_name, role=payload.role,
+                    expires_at=expires_at, token=token, invitation_id=invitation_id,
+                    organization_id=ctx.organization_id,
+                )
+                delivery = outcome.status
+                provider_reference = outcome.provider_reference
+            repository.record_invitation_delivery(
+                context=ctx, invitation_id=invitation_id, delivery_status=delivery,
+                provider_reference=provider_reference, correlation_id=_correlation_id(request_id),
+            )
+        except Exception:
+            # The durable invitation remains valid and the one-time link below
+            # is the truthful manual fallback; do not expose provider details.
+            delivery = "failed"
     return {
         "id": invitation_id,
         "email": email,
@@ -402,8 +443,63 @@ def create_invitation(
         "team_id": str(payload.team_id) if payload.team_id else None,
         "expires_at": expires_at.isoformat(),
         "invitation_token": token,
-        "delivery": "manual_copy",
+        "delivery": delivery,
+        "email_delivery_status": delivery,
+        "provider_reference": provider_reference,
     }
+
+
+@router.post("/invitations/{invitation_id}/retry-email")
+def retry_invitation_email(
+    invitation_id: str,
+    ctx: TrustedBusinessContext = Depends(_get_trusted_context),
+    request_id: str | None = Header(default=None, alias="X-Request-ID"),
+):
+    """Rotate an unexpired pending invite token, then retry delivery once.
+
+    Rotation invalidates the previous fallback link before a new email or
+    manual-copy link is returned, so a failed retry cannot leave two valid
+    invitation capabilities active.
+    """
+    _require_admin(ctx)
+    if not _multi_admin_enabled():
+        raise HTTPException(status_code=409, detail="Invitation delivery status is unavailable until its reviewed migration is activated.")
+    service = _invitation_email_service()
+    if service is None:
+        raise HTTPException(status_code=409, detail="Invitation email delivery is not configured. The invitation can still be copied manually.")
+    try:
+        repository = _membership_repository()
+        invitation = next((row for row in repository.invitations(ctx.organization_id)
+                           if row.get("id") == invitation_id), None)
+        if invitation is None or invitation.get("status") != "pending":
+            raise HTTPException(status_code=404, detail="A pending invitation was not found.")
+        expires_at = datetime.fromisoformat(str(invitation["expires_at"]).replace("Z", "+00:00"))
+        if expires_at <= datetime.now(timezone.utc):
+            raise HTTPException(status_code=409, detail="The invitation has expired; create a new invitation.")
+        token = secrets.token_urlsafe(32)
+        repository.rotate_invitation_token(
+            context=ctx, invitation_id=invitation_id,
+            token_digest=hashlib.sha256(token.encode("ascii")).hexdigest(),
+            correlation_id=_correlation_id(request_id),
+        )
+        organization_name = repository.organization_name(ctx.organization_id)
+        outcome = (service.send_invitation(
+            recipient=str(invitation["email"]), organization_name=organization_name or "",
+            role=str(invitation["role"]), expires_at=expires_at, token=token,
+            invitation_id=invitation_id, organization_id=ctx.organization_id,
+        ) if organization_name else None)
+        delivery = outcome.status if outcome else "failed"
+        provider_reference = outcome.provider_reference if outcome else None
+        repository.record_invitation_delivery(
+            context=ctx, invitation_id=invitation_id, delivery_status=delivery,
+            provider_reference=provider_reference, correlation_id=_correlation_id(request_id),
+        )
+        return {"id": invitation_id, "delivery": delivery, "email_delivery_status": delivery,
+                "provider_reference": provider_reference, "invitation_token": token}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Invitation email retry could not be recorded.") from exc
 
 
 @router.delete("/invitations/{invitation_id}")
@@ -435,6 +531,8 @@ def change_membership(
 ):
     """Change non-Admin membership role/status through the audited RPC."""
     _require_admin(ctx)
+    if payload.role == "admin" and not _multi_admin_enabled():
+        raise HTTPException(status_code=409, detail="Multi-Admin management is unavailable until its reviewed database migration is activated.")
     try:
         repository = _membership_repository()
         if payload.role == "team_manager":
@@ -457,6 +555,12 @@ def change_membership(
     except HTTPException:
         raise
     except Exception as exc:
+        try:
+            from backend.organization_membership import LastActiveAdministratorError
+        except ImportError:  # pragma: no cover
+            from organization_membership import LastActiveAdministratorError
+        if isinstance(exc, LastActiveAdministratorError):
+            raise HTTPException(status_code=409, detail=str(exc)) from None
         raise HTTPException(status_code=503, detail="The membership could not be updated.") from exc
     return {"membership_id": result, "role": payload.role, "status": payload.status}
 

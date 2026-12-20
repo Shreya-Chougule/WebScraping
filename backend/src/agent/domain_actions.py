@@ -794,7 +794,7 @@ class AgentDomainActions:
         )
         if saved.get("organization_id") != context.organization_id or str(saved.get("id")) != association_id:
             raise PermissionError("Qualification persistence did not confirm the requested association.")
-        return {
+        item = {
             "association_id": association_id,
             "title": str(project.get("title") or "Untitled project")[:200],
             "eligibility_status": decision["eligibility"]["status"],
@@ -806,6 +806,41 @@ class AgentDomainActions:
             "details": {"criteria": decision["criteria"]},
             "persisted": True,
         }
+        if decision["qualification"]["status"] == "pending":
+            self._notify_qualification_review(context, item, int(config["version"]))
+        return item
+
+    def _notify_qualification_review(self, context: TrustedBusinessContext,
+                                     item: dict[str, Any], config_version: int) -> None:
+        """Best-effort, idempotent notification to active same-org Admins."""
+        if self._notifications is None:
+            return
+        try:
+            from ..business_ops.notification_recipients import (
+                NotificationRecipientResolver, dispatch_resolved_notification,
+            )
+            title = str(item.get("title") or "Opportunity")[:160]
+            score = item.get("score")
+            score_text = f" with a saved score of {score}/100" if isinstance(score, (int, float)) and not isinstance(score, bool) else " with scoring evidence still incomplete"
+            dispatch_resolved_notification(
+                resolver=NotificationRecipientResolver(self._notifications),
+                dispatcher=self._notifications,
+                context=context,
+                event_kind="qualification_review",
+                requested_user_ids=(),
+                title="Qualification review needed",
+                message=f"{title} remains pending{score_text}. Review its saved evidence in Qualified Leads.",
+                notif_type="warning",
+                idempotency_key=(
+                    "qualification-review:" + hashlib.sha256(
+                        f"{context.organization_id}:{item.get('association_id')}:{config_version}".encode("utf-8")
+                    ).hexdigest()
+                ),
+            )
+        except Exception as exc:
+            # The qualification transaction is already durable. Notification is supplementary.
+            import logging
+            logging.getLogger(__name__).warning("Qualification review notification was suppressed (%s).", type(exc).__name__)
 
     def evaluate_one(self, context: TrustedBusinessContext, arguments: Any,
                      *, idempotency_key: str | None = None) -> dict[str, Any]:
