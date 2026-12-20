@@ -534,7 +534,7 @@ function PersistentTeamWorkspace({ api, currentUser, formatTimestamp }) {
   const revokeInvitation = async (invitation) => {
     setBusyId(invitation.id); setError(''); setNotice('');
     try {
-      await api.delete(`/teams/invitations/${encodeURIComponent(invitation.id)}`);
+      await api.del(`/teams/invitations/${encodeURIComponent(invitation.id)}`);
       setNotice('Invitation revoked.');
       await refresh();
     } catch (requestError) {
