@@ -1,6 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import AssistantMarkdown from './AssistantMarkdown';
 import { friendlyAssistantError } from './assistantErrors';
+import AgentWorkflowPanel from './AgentWorkflowPanel';
+import AgentAutomationPanel from './AgentAutomationPanel';
 
 export const SUGGESTED_PROMPTS = [
   'Find projects related to Artificial Intelligence.',
@@ -63,7 +65,110 @@ function SourceReferences({ knowledge = [], application = [] }) {
   </section>;
 }
 
-export default function AssistantConversation({ compact = false, sessionKey = 'assistant', title = 'Message the assistant', initialMessages, onMessagesChange, api, demoMode = false, readOnly = false, providerAvailable = false, externalProcessingConsentRequired = false, consentScope = '', initialConversationId, onConversationId }) {
+export function resultLinkForAction(actionId) {
+  if (actionId === 'discovery.capabilities' || actionId === 'discovery.compare_outcomes') return '/projects/sources';
+  if (actionId === 'execution.history') return '/projects/activity';
+  if (/^intakes\./.test(actionId)) return '/projects/intake';
+  if (/^(discovery\.|opportunities\.|qualification\.)/.test(actionId)) {
+    return actionId.startsWith('qualification.') || actionId === 'opportunities.rank' ? '/projects/qualified' : '/projects/all';
+  }
+  if (/^assignments\./.test(actionId)) return '/projects/assignments';
+  if (/^(communications\.|contacts\.|templates\.)/.test(actionId)) return '/projects/communications';
+  if (/^(follow_ups\.|reminders\.|escalations\.)/.test(actionId)) return '/projects/follow-ups';
+  if (/^(deals\.|proposals\.|pricing\.|negotiations\.)/.test(actionId)) {
+    return actionId.startsWith('deals.') ? '/projects/deals' : '/projects/proposals';
+  }
+  if (/^automation\./.test(actionId)) return '/settings/automation';
+  if (actionId.startsWith('analytics.')) return '/dashboard';
+  if (actionId.startsWith('team.')) return '/settings/team';
+  if (actionId.startsWith('knowledge.')) return '/settings/knowledge';
+  if (actionId.startsWith('notifications.')) return '/notifications';
+  if (actionId.startsWith('exports.')) return '/exports';
+  return null;
+}
+
+function WorkflowResults({ execution }) {
+  const steps = Array.isArray(execution?.steps) ? execution.steps : [];
+  if (!steps.length) return null;
+  const labels = {
+    records_examined: 'examined', records_extracted: 'extracted',
+    records_persistence_succeeded: 'saved or reused', records_newly_persisted: 'newly saved',
+    records_skipped_duplicate_existing: 'existing duplicates', records_skipped_duplicate_in_batch: 'in-run duplicates',
+    records_persistence_failed: 'persistence failures', records_qualification_approved: 'approved',
+    records_qualification_rejected: 'rejected', records_qualification_pending: 'pending review',
+    records_automatically_promoted: 'promoted for qualification',
+  };
+  return <section className="assistant-execution-results" aria-label="Persisted workflow results">
+    <h4>Saved workflow results</h4>
+    {steps.map((step, index) => {
+      const actionId = String(step.action_id || '');
+      const link = resultLinkForAction(actionId);
+      const metrics = Object.entries(step.counts || {}).filter(([key, value]) => labels[key] && Number.isFinite(value));
+      const items = Array.isArray(step.items) ? step.items : [];
+      return <article key={`${step.step_key || actionId}-${index}`}>
+        <strong>{actionId.split(/[._-]/).filter(Boolean).map((word) => word[0]?.toUpperCase() + word.slice(1)).join(' ') || 'Workflow step'}</strong>
+        <span className={`assistant-result-status assistant-result-status--${String(step.status || 'unknown').replace(/[^a-z_]/g, '')}`}>{String(step.status || 'unknown').replaceAll('_', ' ')}</span>
+        {step.message && <p>{step.message}</p>}
+        {step.explanation && <p>{step.explanation}</p>}
+        {metrics.length > 0 && <p>{metrics.map(([key, value]) => `${labels[key]}: ${value ?? 'unavailable'}`).join(' · ')}</p>}
+        {items.length > 0 && <ul>{items.slice(0, 5).map((item, itemIndex) => <li key={item.reference || item.id || itemIndex}>
+          {link ? <a href={link}>{item.title || 'Saved record'}</a> : <span>{item.title || 'Saved record'}</span>}
+          {item.reference && <span> · Ref {item.reference}</span>}
+          {item.status && <span> · {String(item.status).replaceAll('_', ' ')}</span>}
+          {item.qualification_score != null && <span> · {item.qualification_score}/100</span>}
+          {item.priority && <span> · {item.priority} priority</span>}
+          {item.assigned_to_name && <span> · Owner: {item.assigned_to_name}</span>}
+          {Array.isArray(item.missing_evidence) && item.missing_evidence.length > 0
+            && <span> · Missing evidence: {item.missing_evidence.slice(0, 3).join(', ')}</span>}
+        </li>)}</ul>}
+        {link && <a className="assistant-results-module-link" href={link}>Open related module</a>}
+      </article>;
+    })}
+  </section>;
+}
+
+function ProjectExportDownload({ execution, api }) {
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+  const path = typeof execution?.download_path === 'string'
+    && execution.download_path.startsWith('/projects/export?')
+    && !execution.download_path.startsWith('//')
+    ? execution.download_path : '';
+  if (!path || typeof api?.getBlob !== 'function') return null;
+  const format = execution.download_format === 'excel' ? 'excel' : 'csv';
+  const download = async () => {
+    if (loading) return;
+    setLoading(true);
+    setError('');
+    try {
+      const blob = await api.getBlob(path);
+      if (!blob || blob.size === 0) {
+        setError('There are no matching projects to export.');
+        return;
+      }
+      const objectUrl = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = objectUrl;
+      anchor.download = `scrapescout-projects.${format === 'excel' ? 'xlsx' : 'csv'}`;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+    } catch {
+      setError('The export could not be downloaded. Check your access and try again.');
+    } finally {
+      setLoading(false);
+    }
+  };
+  return <div className="assistant-export-download">
+    <button type="button" onClick={download} disabled={loading}>
+      {loading ? 'Preparing download…' : `Download ${format.toUpperCase()}`}
+    </button>
+    {error && <p role="alert">{error}</p>}
+  </div>;
+}
+
+export default function AssistantConversation({ compact = false, sessionKey = 'assistant', title = 'Message the assistant', initialMessages, onMessagesChange, api, demoMode = false, readOnly = false, role = 'viewer', providerAvailable = false, externalProcessingConsentRequired = false, consentScope = '', initialConversationId, onConversationId }) {
   const [localMessages, setLocalMessages] = useState(initialMessages || []);
   const messages = initialMessages === undefined ? localMessages : initialMessages;
   const [draft, setDraft] = useState('');
@@ -74,6 +179,8 @@ export default function AssistantConversation({ compact = false, sessionKey = 'a
   const consentPreferenceKey = consentScope ? `scrapescout.external-ai-consent:${encodeURIComponent(consentScope)}` : '';
   const [externalProcessingConsent, setExternalProcessingConsent] = useState(() => readExternalConsent(consentPreferenceKey));
   const [pendingConsentMessage, setPendingConsentMessage] = useState('');
+  const [agentRefreshToken, setAgentRefreshToken] = useState(0);
+  const requestKeyRef = useRef(null);
   const consentRequired = !demoMode && providerAvailable && externalProcessingConsentRequired;
   const showConsentControl = !demoMode && (externalProcessingConsentRequired || externalProcessingConsent);
   const endRef = useRef(null);
@@ -112,11 +219,27 @@ export default function AssistantConversation({ compact = false, sessionKey = 'a
     const content = value.trim();
     if (!content || loading || readOnly) return;
     const consentGranted = consentRequired && externalProcessingConsent;
+    if (api && (
+      !requestKeyRef.current
+      || requestKeyRef.current.content !== content
+      || requestKeyRef.current.conversationId !== (conversationId || '')
+    )) {
+      requestKeyRef.current = {
+        key: typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(16).slice(2)}`,
+        content,
+        conversationId: conversationId || '',
+        optimisticMessageId: `${Date.now()}-${Math.random().toString(16).slice(2)}-user`,
+      };
+    }
     setError('');
     setDraft('');
     setPendingConsentMessage('');
     if (!resubmission) {
-      updateMessages((current) => [...current, { id: `${Date.now()}-user`, role: 'user', content, createdAt: new Date().toISOString() }]);
+      const optimisticMessageId = requestKeyRef.current?.optimisticMessageId || `${Date.now()}-user`;
+      updateMessages((current) => current.some((message) => message.id === optimisticMessageId)
+        ? current
+        : [...current, { id: optimisticMessageId, role: 'user', content, createdAt: new Date().toISOString() }]);
     }
     setLoading(true);
     if (api) {
@@ -124,11 +247,40 @@ export default function AssistantConversation({ compact = false, sessionKey = 'a
         const requestBody = {
           message: content,
           conversation_id: conversationId || undefined,
+          idempotency_key: requestKeyRef.current.key,
         };
         if (consentRequired) requestBody.external_processing_consent = consentGranted;
         const response = await api.post('/chat', requestBody);
+        if (
+          !response?.conversation_id
+          || !response?.message?.id
+          || response.message.role !== 'assistant'
+          || typeof response.message.content !== 'string'
+        ) {
+          throw new Error('The assistant returned an incomplete response. Retrying the same message is safe.');
+        }
+        requestKeyRef.current = null;
+        setAgentRefreshToken((current) => current + 1);
         setConversationId(response.conversation_id);
         onConversationId?.(response.conversation_id);
+        const mutationModules = new Set();
+        const completedSteps = response.agent_plan?.steps || [];
+        for (const step of completedSteps) {
+          if (step.status !== 'completed') continue;
+          const actionId = String(step.action_id || '');
+          if (/^(discovery\.|intakes\.|qualification\.|opportunities\.)/.test(actionId)) {
+            ['projects', 'intake', 'qualified', 'dashboard', 'discovery'].forEach((value) => mutationModules.add(value));
+          }
+          if (/^assignments\./.test(actionId)) ['assignments', 'team', 'dashboard', 'notifications'].forEach((value) => mutationModules.add(value));
+          if (/^(communications\.|follow_ups\.|reminders\.|escalations\.|notifications\.)/.test(actionId)) ['communications', 'followups', 'notifications', 'dashboard'].forEach((value) => mutationModules.add(value));
+          if (/^(deals\.|proposals\.|pricing\.|negotiations\.)/.test(actionId)) ['deals', 'proposals', 'notifications', 'dashboard'].forEach((value) => mutationModules.add(value));
+          if (/^automation\./.test(actionId)) ['automation', 'scheduler', 'dashboard'].forEach((value) => mutationModules.add(value));
+        }
+        if (mutationModules.size > 0) {
+          window.dispatchEvent(new CustomEvent('scrapescout:business-data-updated', {
+            detail: { modules: [...mutationModules] },
+          }));
+        }
         if (!demoMode && response.conversation_id) {
           window.dispatchEvent(new CustomEvent('scrapescout:conversation-updated', {
             detail: { conversationId: response.conversation_id },
@@ -155,10 +307,15 @@ export default function AssistantConversation({ compact = false, sessionKey = 'a
             applicationSourceIds: response.message.application_source_ids || [],
             knowledgeSources: response.message.knowledge_sources || response.knowledge_sources || [],
             applicationSources: response.message.application_sources || response.application_sources || [],
+            agentPlan: response.agent_plan || null,
+            agentExecution: response.agent_execution || null,
           }];
         });
       } catch (requestError) {
         setError(friendlyAssistantError(requestError));
+        // Keep the failed prompt ready so retrying keeps the same server key
+        // and does not create a second optimistic message.
+        setDraft(content);
       } finally { setLoading(false); }
       return;
     }
@@ -193,6 +350,19 @@ export default function AssistantConversation({ compact = false, sessionKey = 'a
             <div className="assistant-message-label">{message.role === 'user' ? 'You' : 'ScrapeScout Assistant'}</div>
             <AssistantMarkdown>{userFacingMessageContent(message)}</AssistantMarkdown>
             <SourceReferences knowledge={message.knowledgeSources || []} application={message.applicationSources || []} />
+            {message.agentPlan?.steps?.length > 0 && (
+              <section className="assistant-action-plan" aria-label="Action plan">
+                <strong>{message.agentExecution?.status === 'completed' ? 'Completed action' : 'Action status'}</strong>
+                {message.agentPlan.steps.map((step) => (
+                  <p key={step.step_id}>
+                    <span>{String(step.action_id || 'Requested action').split(/[._-]/).filter(Boolean).map((part) => part[0]?.toUpperCase() + part.slice(1)).join(' ')}</span>
+                    {' · '}{String(step.status || 'proposed').replaceAll('_', ' ')}
+                  </p>
+                ))}
+              </section>
+            )}
+            <WorkflowResults execution={message.agentExecution} />
+            <ProjectExportDownload execution={message.agentExecution} api={api} />
             <time dateTime={message.createdAt}>{timestampLabel(message.createdAt)}</time>
           </article>
         ))}
@@ -207,6 +377,16 @@ export default function AssistantConversation({ compact = false, sessionKey = 'a
         {error && <div className="assistant-error" role="alert"><span>{error}</span>{!readOnly && <button type="button" onClick={() => sendMessage(messages[messages.length - 1]?.content || '')}>Retry</button>}</div>}
         <div ref={endRef} />
       </div>
+      {!demoMode && typeof api?.get === 'function' && (
+        <details className={`assistant-automation-details assistant-activity-details${compact ? ' chatbot-workflow-details' : ''}`}>
+          <summary>Action approvals and recent activity</summary>
+          <AgentWorkflowPanel api={api} role={role} refreshToken={agentRefreshToken} />
+        </details>
+      )}
+      {!demoMode && typeof api?.get === 'function' && <details className="assistant-automation-details">
+        <summary>Automation controls and recent runs</summary>
+        <AgentAutomationPanel api={api} role={role} refreshToken={agentRefreshToken} compact />
+      </details>}
       <form className="assistant-composer" onSubmit={submit}>
         <label className="visually-hidden" htmlFor={`assistant-input-${sessionKey}`}>{title}</label>
         <textarea

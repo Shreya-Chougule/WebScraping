@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { EmptyState, LoadingState, StatusBanner } from '../components/FeedbackStates';
 import KeyboardScrollableTable from '../components/KeyboardScrollableTable';
+import AgentAutomationPanel from '../components/AgentAutomationPanel';
+import useBusinessDataRefresh from '../hooks/useBusinessDataRefresh';
 import { expectArrayResponse } from '../services/responseValidation';
 
 /**
@@ -18,6 +20,7 @@ function DemoAutomationSettingsPage({
   onDismissFetchError,
   onManualFetch,
   liveDiscoveryEnabled = false,
+  liveDiscoveryReason = '',
   onSourcesChanged,
   onOpenScheduler,
   schedulerStatus,
@@ -32,6 +35,10 @@ function DemoAutomationSettingsPage({
 
   // Bounded discovery request options.
   const [manualMaxPages, setManualMaxPages] = useState(3);
+  const [manualTechnology, setManualTechnology] = useState('');
+  const [manualMinimumBudget, setManualMinimumBudget] = useState('');
+  const [manualMaximumBudget, setManualMaximumBudget] = useState('');
+  const [manualBudgetCurrency, setManualBudgetCurrency] = useState('INR');
 
   // Sources State (includes both active and inactive sources)
   const [allSources, setAllSources] = useState([]);
@@ -97,7 +104,14 @@ function DemoAutomationSettingsPage({
       await onManualFetch({});
       return;
     }
-    await onManualFetch({ max_pages: Number(manualMaxPages) });
+    await onManualFetch({
+      query: 'public freelance listings',
+      max_pages: Number(manualMaxPages),
+      technology: manualTechnology.trim() || null,
+      minimum_budget: manualMinimumBudget,
+      maximum_budget: manualMaximumBudget,
+      budget_currency: manualMinimumBudget || manualMaximumBudget ? manualBudgetCurrency : null,
+    });
   };
 
   // Source Form Helpers
@@ -366,7 +380,7 @@ function DemoAutomationSettingsPage({
             <p className="muted-text" style={{ marginTop: 4 }}>
               {demoMode
                 ? 'Runs a local fixture through normalization and deduplication. No external platform or provider is contacted.'
-                : <>Choose a bounded page limit for private intake (<code>POST /platforms/truelancer/discover</code>). ScraperAPI and request pacing are controlled by the server.</>}
+              : <>Fetch a bounded set through ScraperAPI. Valid listings are saved to private intake first; technology and budget filters affect the result view only.</>}
             </p>
           </div>
         </div>
@@ -381,6 +395,24 @@ function DemoAutomationSettingsPage({
         <form onSubmit={handleConfiguredManualFetch}>
           {!demoMode && <>
           <div className="filters-grid-advanced">
+            <div className="form-group">
+              <label htmlFor="manualTechnology">Technology filter</label>
+              <input id="manualTechnology" value={manualTechnology} onChange={(event) => setManualTechnology(event.target.value)} maxLength={80} placeholder="e.g. React" />
+            </div>
+            <div className="form-group">
+              <label htmlFor="manualMinimumBudget">Minimum budget</label>
+              <input id="manualMinimumBudget" type="number" min="0" step="0.01" value={manualMinimumBudget} onChange={(event) => setManualMinimumBudget(event.target.value)} placeholder="Optional" />
+            </div>
+            <div className="form-group">
+              <label htmlFor="manualMaximumBudget">Maximum budget</label>
+              <input id="manualMaximumBudget" type="number" min="0" step="0.01" value={manualMaximumBudget} onChange={(event) => setManualMaximumBudget(event.target.value)} placeholder="Optional" />
+            </div>
+            <div className="form-group">
+              <label htmlFor="manualBudgetCurrency">Budget currency</label>
+              <select id="manualBudgetCurrency" value={manualBudgetCurrency} onChange={(event) => setManualBudgetCurrency(event.target.value)} disabled={!manualMinimumBudget && !manualMaximumBudget}>
+                {['INR', 'USD', 'EUR', 'GBP', 'CAD', 'AUD'].map((currency) => <option key={currency} value={currency}>{currency}</option>)}
+              </select>
+            </div>
             <div className="form-group">
               <label htmlFor="manualMaxPages">Max Pages (1–3)</label>
               <input
@@ -405,7 +437,7 @@ function DemoAutomationSettingsPage({
               {fetchingTruelancer ? (demoMode ? 'Running synthetic discovery...' : 'Running Truelancer discovery...') : (demoMode ? 'Run Synthetic Discovery' : (liveDiscoveryEnabled ? 'Run Truelancer Discovery' : 'Truelancer discovery disabled'))}
             </button>
 
-            {!demoMode && !liveDiscoveryEnabled && <span className="muted-text">Live provider authorization is pending; no request will be sent.</span>}
+            {!demoMode && !liveDiscoveryEnabled && <span className="muted-text" role="status">{liveDiscoveryReason || 'Discovery is disabled in the backend configuration; no request will be sent.'}</span>}
 
             {lastFetchResult && (
               <span className="muted-text">
@@ -793,17 +825,98 @@ function DemoAutomationSettingsPage({
 
 export default function AutomationSettingsPage(props) {
   if (props.demoMode) return <DemoAutomationSettingsPage {...props} />;
+  return <IntegratedAutomationSettingsPage {...props} />;
+}
+
+function IntegratedAutomationSettingsPage(props) {
+  const { onRefreshSchedules, onSourcesChanged } = props;
+  const [technology, setTechnology] = useState('');
+  const [minimumBudget, setMinimumBudget] = useState('');
+  const [maximumBudget, setMaximumBudget] = useState('');
+  const [currency, setCurrency] = useState('INR');
+  const [pages, setPages] = useState(1);
+  const [validationError, setValidationError] = useState('');
+  const maxPages = Number.isInteger(props.liveDiscoveryMaxPages)
+    ? Math.min(3, Math.max(1, props.liveDiscoveryMaxPages)) : 1;
+  useEffect(() => setPages((value) => Math.min(value, maxPages)), [maxPages]);
+  const refreshDiscoverySettings = useCallback(() => Promise.all([
+    onSourcesChanged?.(), onRefreshSchedules?.(),
+  ]), [onSourcesChanged, onRefreshSchedules]);
+  useBusinessDataRefresh(refreshDiscoverySettings, ['discovery', 'sources', 'automation', 'scheduler']);
+
+  const submitDiscovery = (event) => {
+    event.preventDefault();
+    setValidationError('');
+    const minimum = minimumBudget === '' ? null : Number(minimumBudget);
+    const maximum = maximumBudget === '' ? null : Number(maximumBudget);
+    if ((minimum !== null && !Number.isFinite(minimum)) || (maximum !== null && !Number.isFinite(maximum))) {
+      setValidationError('Enter a valid numeric budget.');
+      return;
+    }
+    if (minimum !== null && maximum !== null && minimum > maximum) {
+      setValidationError('Minimum budget cannot exceed maximum budget.');
+      return;
+    }
+    props.onManualFetch?.({
+      query: 'public freelance listings',
+      max_pages: Math.min(maxPages, Math.max(1, Number(pages) || 1)),
+      technology: technology.trim() || null,
+      minimum_budget: minimum,
+      maximum_budget: maximum,
+      budget_currency: minimum !== null || maximum !== null ? currency : null,
+    });
+  };
+
+  const role = props.currentUser?.role || props.role || (props.isAdmin ? 'admin' : 'viewer');
+  const isAdmin = role === 'admin';
+  const enabled = props.liveDiscoveryEnabled === true;
   return <section className="page-stack" data-testid="production-automation-status">
-    <section className="panel">
-      <div className="panel-header"><div><h2 className="panel-title">Automation and Feature Availability</h2><p className="muted-text">Schedule preferences are saved separately under Settings. Provider access, communication delivery, qualification activation and background execution stay gated.</p></div><span className="badge badge-warning">Execution gated</span></div>
-      <div className="business-record-list">
-        <article className="business-record"><strong>Truelancer discovery</strong><span>Disabled · marketplace permission and production activation are still pending. ScraperAPI technical support is confirmed. No request is made from this page.</span></article>
-        <article className="business-record"><strong>Scheduler</strong><span>Execution disabled · organization schedule preferences are saved separately; no worker is enabled or run.</span></article>
-        <article className="business-record"><strong>External outreach</strong><span>Dispatch disabled · the runtime has no external delivery adapter. Preparation and manual confirmation remain available.</span></article>
-        <article className="business-record"><strong>Follow-up execution</strong><span>Automatic execution disabled · internal reminders and follow-up records remain available.</span></article>
-        <article className="business-record"><strong>Qualification writes</strong><span>Controlled by the atomic persistence feature gate; this page does not enable it or modify organization configuration.</span></article>
+    <section className="panel" aria-labelledby="integrated-discovery-heading">
+      <div className="panel-header">
+        <div><h2 className="panel-title" id="integrated-discovery-heading">Truelancer discovery</h2>
+          <p className="muted-text">The owner has authorized bounded public retrieval through ScraperAPI. Every valid listing is saved to private intake before these display filters are applied.</p></div>
+        <span className={`badge ${enabled ? 'badge-success' : 'badge-warning'}`}>{enabled ? 'Ready' : 'Unavailable'}</span>
       </div>
-      <p role="note">Source and keyword CRUD, automatic discovery, dispatch, and scheduler execution remain unavailable until tenant-scoped contracts and operational approval are in place. The isolated synthetic demo keeps its own controls.</p>
+      <form onSubmit={submitDiscovery} aria-label="Truelancer discovery filters">
+        <div className="filters-grid-advanced">
+          <div className="form-group"><label htmlFor="integrated-discovery-technology">Technology</label>
+            <input id="integrated-discovery-technology" value={technology} maxLength={80} onChange={(event) => setTechnology(event.target.value)} placeholder="e.g. React" /></div>
+          <div className="form-group"><label htmlFor="integrated-discovery-minimum">Minimum budget</label>
+            <input id="integrated-discovery-minimum" type="number" min="0" step="0.01" value={minimumBudget} onChange={(event) => setMinimumBudget(event.target.value)} /></div>
+          <div className="form-group"><label htmlFor="integrated-discovery-maximum">Maximum budget</label>
+            <input id="integrated-discovery-maximum" type="number" min="0" step="0.01" value={maximumBudget} onChange={(event) => setMaximumBudget(event.target.value)} /></div>
+          <div className="form-group"><label htmlFor="integrated-discovery-currency">Currency</label>
+            <select id="integrated-discovery-currency" value={currency} onChange={(event) => setCurrency(event.target.value)} disabled={!minimumBudget && !maximumBudget}>
+              {['INR', 'USD', 'EUR', 'GBP', 'CAD', 'AUD'].map((value) => <option key={value} value={value}>{value}</option>)}
+            </select></div>
+          <div className="form-group"><label htmlFor="integrated-discovery-pages">Pages (maximum {maxPages})</label>
+            <input id="integrated-discovery-pages" type="number" min="1" max={maxPages} value={pages} onChange={(event) => setPages(Number(event.target.value))} /></div>
+        </div>
+        {validationError && <p role="alert">{validationError}</p>}
+        {props.fetchError && <StatusBanner type="error" message={props.fetchError} onDismiss={props.onDismissFetchError} dismissLabel="Dismiss discovery error" />}
+        <div className="form-actions">
+          <button type="submit" className="primary-btn" disabled={!isAdmin || !enabled || props.fetchingTruelancer}>
+            {props.fetchingTruelancer ? 'Fetching listings…' : 'Fetch and save listings'}
+          </button>
+          {!enabled && <span className="muted-text" role="status">{props.liveDiscoveryReason || 'The backend has not enabled Truelancer discovery.'}</span>}
+          {props.lastFetchResult && <span className="muted-text" role="status">
+            Last run: {props.lastFetchResult.run_status}; {props.lastFetchResult.records_persistence_succeeded ?? 0} persisted or reused; {props.lastFetchResult.records_matching_filters ?? 0} matched the filters.
+          </span>}
+        </div>
+      </form>
+    </section>
+    <AgentAutomationPanel api={props.api} role={props.currentUser?.role || (props.isAdmin ? 'admin' : 'viewer')}
+      currentUser={props.currentUser} showConfiguration />
+    <section className="panel">
+      <div className="panel-header"><div><h2 className="panel-title">Automation and Feature Availability</h2><p className="muted-text">The one-shot discovery status above comes from the backend. Recurring work requires durable storage, an enabled organization policy, approved action handlers and a running worker.</p></div><span className={`badge ${enabled ? 'badge-neutral' : 'badge-warning'}`}>{enabled ? 'One-shot ready · worker status below' : 'Some capabilities unavailable'}</span></div>
+      <div className="business-record-list">
+        <article className="business-record"><strong>Scheduled Truelancer discovery</strong><span>Recurring discovery is not running. It requires hosted automation persistence, an enabled organization job and action policy, and a persistent worker. The one-shot Admin fetch above is separately capability-gated.</span></article>
+        <article className="business-record"><strong>Scheduled agent workflows</strong><span>Admin configuration and run history are available where the backend supports them; saved jobs do not execute unless the durable worker and organization controls are active.</span></article>
+        <article className="business-record"><strong>External outreach</strong><span>Dispatch disabled · the runtime has no external delivery adapter. Preparation and manual confirmation remain available.</span></article>
+        <article className="business-record"><strong>Follow-up execution</strong><span>Internal follow-up records and reminders remain available; unattended processing depends on the durable worker. No external follow-up is sent.</span></article>
+        <article className="business-record"><strong>Qualification rules</strong><span>Admins manage the versioned company criteria on Qualified Leads. This page does not change or activate the organization's rubric.</span></article>
+      </div>
+      <p role="note">External message delivery and unattended scheduling remain independently gated. A successful fetch creates private review records only; it does not qualify, assign, publish, or contact a listing.</p>
     </section>
   </section>;
 }

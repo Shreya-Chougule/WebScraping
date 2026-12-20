@@ -25,8 +25,6 @@ import {
   expectSchedulerStatus,
 } from './services/responseValidation';
 
-const PRODUCTION_BUILD = process.env.NODE_ENV === 'production';
-const LIVE_TRUELANCER_DISCOVERY_UI_ENABLED = process.env.REACT_APP_TRUELANCER_AUTOMATED_DISCOVERY_ENABLED === 'true';
 // Demo behavior is opt-in in development and is impossible in production builds.
 const DEMO_REQUESTED = isLocalDemoMode(process.env.NODE_ENV, process.env.REACT_APP_DEMO_MODE);
 const DEMO_MODE = DEMO_REQUESTED && isLoopbackApiUrl(API_BASE_URL);
@@ -214,7 +212,7 @@ const PAGE_META = {
   },
   automation: {
     title: 'Automation Settings',
-    subtitle: 'Manage scraping sources, classification keywords, and manual fetch options.',
+    subtitle: 'Review discovery access, worker gates, saved workflows, schedules, and execution history.',
   },
   settings: {
     title: 'Settings',
@@ -691,6 +689,10 @@ function App() {
             integration_status: platform.integration_status,
             capabilities: platform.capabilities,
             compliance: platform.compliance,
+            automated_discovery_available: platform.automated_discovery_available === true,
+            automated_discovery_reason: platform.automated_discovery_reason || null,
+            automated_discovery_max_pages: Number.isInteger(platform.automated_discovery_max_pages)
+              ? platform.automated_discovery_max_pages : 1,
           })));
           if (outcomeReportingAvailable) {
             setPlatformPerformanceLoading(true);
@@ -959,6 +961,22 @@ function App() {
     }
   }, [isLoggedIn, refreshDashboard]);
 
+  // The assistant announces only mutations confirmed by completed backend steps.
+  // Refresh the mounted workspace and its top-level dashboard data from the API.
+  useEffect(() => {
+    const refreshAfterAssistantMutation = (event) => {
+      const modules = Array.isArray(event?.detail?.modules) ? event.detail.modules : [];
+      if (!modules.length || !isLoggedIn) return;
+      if (modules.some((module) => ['projects', 'qualified', 'discovery'].includes(module))) {
+        setDiscoveryRefreshKey((value) => value + 1);
+      }
+      refreshDashboard();
+      window.dispatchEvent(new CustomEvent('scrapescout:workspace-refresh', { detail: { modules } }));
+    };
+    window.addEventListener('scrapescout:business-data-updated', refreshAfterAssistantMutation);
+    return () => window.removeEventListener('scrapescout:business-data-updated', refreshAfterAssistantMutation);
+  }, [isLoggedIn, refreshDashboard]);
+
   // Default schedule source selection to first active source
   useEffect(() => {
     if (!schedSourceId && sources.length > 0) {
@@ -1061,9 +1079,10 @@ function App() {
 
   // Handle Manual Truelancer Fetch
   const handleManualTruelancerFetch = async (requestOptions = {}) => {
-    if (!isAdmin || PRODUCTION_BUILD) return;
-    if (!DEMO_MODE && !LIVE_TRUELANCER_DISCOVERY_UI_ENABLED) {
-      setFetchError('Automated Truelancer discovery remains disabled because marketplace permission has not been established.');
+    if (!isAdmin) return;
+    const configuredTruelancer = sources.find((source) => (source.name || '').trim().toLowerCase() === 'truelancer');
+    if (!DEMO_MODE && configuredTruelancer?.automated_discovery_available !== true) {
+      setFetchError(configuredTruelancer?.automated_discovery_reason || 'Truelancer discovery is unavailable in the current backend configuration.');
       return;
     }
     if (fetchingTruelancer) return;
@@ -1084,12 +1103,46 @@ function App() {
       const result = DEMO_MODE
         ? await api.post('/demo/discovery/run', {})
         : await api.post('/platforms/truelancer/discover', {
+          query: typeof payload.query === 'string' && payload.query.trim() ? payload.query.trim() : 'public freelance listings',
           max_pages: Number.isInteger(payload.max_pages) ? payload.max_pages : 1,
+          technology: typeof payload.technology === 'string' && payload.technology.trim() ? payload.technology.trim() : null,
+          minimum_budget: payload.minimum_budget === '' || payload.minimum_budget == null ? null : Number(payload.minimum_budget),
+          maximum_budget: payload.maximum_budget === '' || payload.maximum_budget == null ? null : Number(payload.maximum_budget),
+          budget_currency: typeof payload.budget_currency === 'string' && payload.budget_currency.trim() ? payload.budget_currency.trim().toUpperCase() : null,
         });
+      if (!DEMO_MODE) {
+        const requiredCounts = [
+          'records_examined', 'records_extracted', 'records_persistence_succeeded',
+          'records_persistence_failed', 'records_matching_filters',
+        ];
+        if (!result || !['success', 'partial_success'].includes(result.run_status)
+            || requiredCounts.some((key) => !Number.isInteger(result[key]) || result[key] < 0)) {
+          throw new Error('The server did not confirm a complete Truelancer discovery result. Refresh the run status before retrying.');
+        }
+      }
       setLastFetchResult(result);
-      setSuccessMessage(DEMO_MODE
-        ? `Synthetic discovery finished: ${result.inserted} inserted, ${result.duplicate_skipped} duplicates skipped. New opportunities remain pending qualification.`
-        : `Truelancer discovery finished (${result.run_status}): ${result.records_persistence_succeeded || 0} persisted or safely reused; relevance and qualification remain separate review steps.`);
+      if (DEMO_MODE) {
+        setSuccessMessage(`Synthetic discovery finished: ${result.inserted} inserted, ${result.duplicate_skipped} duplicates skipped. New opportunities remain pending qualification.`);
+      } else {
+        const qualificationSummary = result.automatic_qualification_available === true
+          ? `Screening found ${result.records_eligibility_eligible ?? 'an unreported number of'} eligible, ${result.records_eligibility_pending ?? 'an unreported number of'} pending review, and ${result.records_eligibility_ineligible ?? 'an unreported number of'} ineligible listings. ${result.records_automatically_promoted ?? 'Not reported'} promoted; ${result.records_qualification_persisted ?? 'Not reported'} evaluations saved; ${result.records_qualification_existing_preserved ?? 'Not reported'} existing evaluations preserved.`
+          : `Automatic promotion and qualification were unavailable${result.automatic_qualification_unavailable_reason ? `: ${result.automatic_qualification_unavailable_reason}` : ' under server configuration'}.`;
+        const persistenceSummary = result.records_persistence_failed === 0
+          ? 'No listing persistence failures were reported.'
+          : `${result.records_persistence_failed} persistence failures were reported.`;
+        const warningCount = Number.isInteger(result.warnings?.length) ? result.warnings.length : 0;
+        const warningSummary = Number.isInteger(result.warnings?.length) && result.warnings.length > 0
+          ? ` ${warningCount} additional run warning${warningCount === 1 ? '' : 's'} ${warningCount === 1 ? 'needs' : 'need'} review.`
+          : '';
+        const persistedCount = result.records_persistence_succeeded;
+        const persistedLabel = persistedCount === 1 ? 'valid listing' : 'valid listings';
+        const runSummary = `Truelancer discovery ${result.run_status === 'success' ? 'finished' : `finished with ${result.run_status} status`}: ${persistedCount} ${persistedLabel} persisted or safely reused; ${result.records_matching_filters} matched your filters. ${qualificationSummary}`;
+        if (result.run_status === 'success' && result.records_persistence_failed === 0) {
+          setSuccessMessage(runSummary);
+        } else {
+          setFetchError(`${runSummary} ${persistenceSummary}${warningSummary} Review the run summary before retrying; duplicate protection is enabled.`);
+        }
+      }
       if (!DEMO_MODE) setDiscoveryRefreshKey((value) => value + 1);
       await refreshDashboard();
     } catch (err) {
@@ -1404,9 +1457,10 @@ function App() {
       (s) => (s.name || '').trim().toLowerCase() === 'truelancer'
     ) || null;
   }, [sources]);
+  const liveDiscoveryEnabled = DEMO_MODE || truelancerSource?.automated_discovery_available === true;
   const truelancerStatusLabel = DEMO_MODE
     ? (truelancerSource ? 'Demo' : 'Pending')
-    : truelancerSource && !LIVE_TRUELANCER_DISCOVERY_UI_ENABLED ? 'Discovery gated'
+    : truelancerSource && !liveDiscoveryEnabled ? 'Configured off'
       : truelancerSource?.integration_status === 'connected' ? 'Connected'
       : truelancerSource?.integration_status === 'manual_fallback' ? 'Manual mode'
         : truelancerSource?.integration_status === 'disabled' ? 'Disabled'
@@ -1414,19 +1468,21 @@ function App() {
 
   const typeCounts = analytics?.projects_by_type || {};
   const runCounts = analytics?.scraping_runs || {};
-  const duplicateProjectsCount = allProjects.filter((p) => p.is_duplicate === true).length;
   const upcomingSchedules = analytics?.upcoming_schedules || [];
 
   const stats = [
-    { label: 'Total Projects', value: analytics?.total_projects ?? '—' },
-    { label: 'Discovered Today', value: analytics?.projects_today ?? '—' },
-    { label: 'Inserted Today', value: analytics?.inserted_today ?? analytics?.projects_today ?? '—' },
-    { label: 'Duplicates Skipped', value: analytics?.duplicates_skipped ?? duplicateProjectsCount },
-    { label: 'Active Sources', value: analytics?.active_sources_count ?? sources.length },
+    { label: 'Total Projects', value: analytics?.total_projects },
+    { label: 'Discovered Today', value: analytics?.projects_today },
+    { label: 'Inserted Today', value: analytics?.inserted_today },
+    { label: 'Duplicates Skipped', value: analytics?.duplicates_skipped },
+    { label: 'Active Sources', value: analytics?.active_sources_count },
     { label: 'Web Projects', value: typeCounts.Web ?? 0 },
     { label: 'App Projects', value: typeCounts.Mobile ?? typeCounts.App ?? 0 },
     { label: 'Web & App Projects', value: typeCounts.Both ?? 0 },
   ];
+  const runMetric = (key) => Number.isFinite(runCounts[key])
+    ? runCounts[key]
+    : analyticsLoading ? 'Loading' : analyticsError ? 'Unavailable' : 'Not reported';
 
   const renderProjectCard = (project) => (
     <article key={project.id} className="project-card">
@@ -1502,19 +1558,19 @@ function App() {
             <p>Run a local fixture through the existing normalization, keyword classification, and deduplication logic. No platform, Supabase, or external service is contacted.</p>
           </> : <>
             <h3>Truelancer Live Fetch</h3>
-            <p>Fetch, normalize, deduplicate, and privately persist valid listings first. Company relevance and commercial qualification are reviewed separately. Automated access remains gated because Truelancer permission has not been established.</p>
+            <p>Fetch through ScraperAPI, normalize, deduplicate, and privately persist every valid listing first. Company relevance and commercial qualification are reviewed separately. Discovery runs only when the backend provider and server feature gate are configured.</p>
           </>}
         </div>
 
-        {isAdmin && (DEMO_MODE || !PRODUCTION_BUILD) && <div className="fetch-actions">
+        {isAdmin && <div className="fetch-actions">
           <button
             type="button"
             className="primary-btn"
             onClick={handleManualTruelancerFetch}
-            disabled={fetchingTruelancer || (!DEMO_MODE && !LIVE_TRUELANCER_DISCOVERY_UI_ENABLED)}
-            title={DEMO_MODE ? 'Run local synthetic discovery' : 'Live discovery is disabled because marketplace permission is unresolved'}
+            disabled={fetchingTruelancer || (!DEMO_MODE && !liveDiscoveryEnabled)}
+            title={DEMO_MODE ? 'Run local synthetic discovery' : (liveDiscoveryEnabled ? 'Fetch through ScraperAPI and save valid listings to private intake' : (truelancerSource?.automated_discovery_reason || 'Discovery is disabled in server configuration'))}
           >
-            {fetchingTruelancer ? (DEMO_MODE ? 'Running synthetic discovery...' : 'Fetching from Truelancer...') : (DEMO_MODE ? 'Run Synthetic Discovery' : 'Fetch from Truelancer (disabled)')}
+            {fetchingTruelancer ? (DEMO_MODE ? 'Running synthetic discovery...' : 'Fetching from Truelancer...') : (DEMO_MODE ? 'Run Synthetic Discovery' : (liveDiscoveryEnabled ? 'Fetch from Truelancer' : 'Fetch from Truelancer (disabled)'))}
           </button>
         </div>}
       </div>
@@ -1545,6 +1601,13 @@ function App() {
               <div className="fetch-metric"><span>Newly Persisted</span><strong>{lastFetchResult.records_newly_persisted ?? 'Not reported by RPC'}</strong></div>
               <div className="fetch-metric"><span>Duplicates in Batch</span><strong>{lastFetchResult.records_skipped_duplicate_in_batch}</strong></div>
               <div className="fetch-metric"><span>Relevant / Irrelevant / Pending</span><strong>{lastFetchResult.records_relevant} / {lastFetchResult.records_irrelevant} / {lastFetchResult.records_relevance_pending}</strong></div>
+              <div className="fetch-metric"><span>Eligibility eligible / pending / ineligible</span><strong>{lastFetchResult.records_eligibility_eligible ?? 'Not reported'} / {lastFetchResult.records_eligibility_pending ?? 'Not reported'} / {lastFetchResult.records_eligibility_ineligible ?? 'Not reported'}</strong></div>
+              <div className="fetch-metric"><span>Qualification approved / pending / rejected</span><strong>{lastFetchResult.records_qualification_approved ?? 'Not reported'} / {lastFetchResult.records_qualification_pending ?? 'Not reported'} / {lastFetchResult.records_qualification_rejected ?? 'Not reported'}</strong></div>
+              <div className="fetch-metric"><span>Automatic promotions</span><strong>{lastFetchResult.records_automatically_promoted ?? 'Not reported'}</strong></div>
+              <div className="fetch-metric"><span>Evaluations saved</span><strong>{lastFetchResult.records_qualification_persisted ?? 'Not reported'}</strong></div>
+              <div className="fetch-metric"><span>Existing evaluations preserved</span><strong>{lastFetchResult.records_qualification_existing_preserved ?? 'Not reported'}</strong></div>
+              <div className="fetch-metric"><span>Qualification write failures</span><strong>{lastFetchResult.records_qualification_persistence_failed ?? 'Not reported'}</strong></div>
+              <div className="fetch-metric"><span>Automatic qualification available</span><strong>{lastFetchResult.automatic_qualification_available === true ? 'Yes' : 'No'}</strong></div>
               <div className="fetch-metric"><span>Invalid Listings</span><strong>{lastFetchResult.records_skipped_invalid}</strong></div>
               <div className="fetch-metric"><span>Persistence Failures</span><strong>{lastFetchResult.records_persistence_failed}</strong></div>
             </>
@@ -1886,11 +1949,13 @@ function App() {
               </section>
               {renderManualFetchPanel()}
 
-              <section className="stats-grid" aria-label="Dashboard statistics">
+              <section className="stats-grid" aria-label="Dashboard statistics" aria-busy={analyticsLoading}>
                 {stats.map((stat) => (
                   <div className="stat-card" key={stat.label}>
                     <p>{stat.label}</p>
-                    <h2>{analyticsLoading && stat.value === '—' ? '...' : analyticsError && !analytics ? 'Unavailable' : stat.value}</h2>
+                    <h2 className={stat.value == null ? 'stat-value-unavailable' : undefined}>
+                      {stat.value != null ? stat.value : analyticsLoading ? 'Loading' : analyticsError && !analytics ? 'Unavailable' : 'Not reported'}
+                    </h2>
                   </div>
                 ))}
               </section>
@@ -1985,19 +2050,19 @@ function App() {
                   ) : <div className="source-list">
                     <div className="source-item">
                       <span>Total Runs</span>
-                      <strong>{runCounts.total ?? 0}</strong>
+                      <strong>{runMetric('total')}</strong>
                     </div>
                     <div className="source-item">
                       <span>Successful</span>
-                      <span className="badge badge-success">{runCounts.successful ?? 0}</span>
+                      <span className="badge badge-success">{runMetric('successful')}</span>
                     </div>
                     <div className="source-item">
                       <span>Failed</span>
-                      <span className="badge badge-danger">{runCounts.failed ?? 0}</span>
+                      <span className="badge badge-danger">{runMetric('failed')}</span>
                     </div>
                     <div className="source-item">
                       <span>Running</span>
-                      <span className="badge badge-info">{runCounts.running ?? 0}</span>
+                      <span className="badge badge-info">{runMetric('running')}</span>
                     </div>
                   </div>}
                 </section>
@@ -2442,10 +2507,10 @@ function App() {
                     type="button"
                     className="primary-btn"
                     onClick={handleManualTruelancerFetch}
-                    disabled={fetchingTruelancer || (!DEMO_MODE && !LIVE_TRUELANCER_DISCOVERY_UI_ENABLED)}
-                    title={DEMO_MODE ? 'Run local synthetic discovery' : 'Live discovery is disabled because marketplace permission is unresolved'}
+                    disabled={fetchingTruelancer || (!DEMO_MODE && !liveDiscoveryEnabled)}
+                    title={DEMO_MODE ? 'Run local synthetic discovery' : (liveDiscoveryEnabled ? 'Fetch through ScraperAPI and save valid listings to private intake' : (truelancerSource?.automated_discovery_reason || 'Discovery is disabled in server configuration'))}
                   >
-                    {fetchingTruelancer ? 'Fetching from Truelancer...' : (DEMO_MODE ? 'Run Synthetic Discovery' : 'Fetch from Truelancer (disabled)')}
+                    {fetchingTruelancer ? 'Fetching from Truelancer...' : (DEMO_MODE ? 'Run Synthetic Discovery' : (liveDiscoveryEnabled ? 'Fetch from Truelancer' : 'Fetch from Truelancer (disabled)'))}
                   </button>
                 </div>
 
@@ -2469,11 +2534,12 @@ function App() {
                           <div className="source-card" key={src.id}>
                             <div className="panel-header" style={{ marginBottom: 0 }}>
                               <strong>{src.name}</strong>
-                              <span className={`badge ${DEMO_MODE ? 'badge-neutral' : !LIVE_TRUELANCER_DISCOVERY_UI_ENABLED && src.id === 'truelancer' ? 'badge-warning' : src.integration_status === 'connected' ? 'badge-success' : 'badge-warning'}`}>{DEMO_MODE ? 'Synthetic demo source' : !LIVE_TRUELANCER_DISCOVERY_UI_ENABLED && src.id === 'truelancer' ? 'Discovery gated' : src.integration_status === 'connected' ? 'Connected' : src.integration_status === 'manual_fallback' ? 'Manual workflow' : src.integration_status === 'disabled' ? 'Disabled' : src.integration_status === 'planned' ? 'Planned' : 'Status unavailable'}</span>
+                              <span className={`badge ${DEMO_MODE ? 'badge-neutral' : src.id === 'truelancer' && src.automated_discovery_available ? 'badge-success' : src.id === 'truelancer' ? 'badge-warning' : src.integration_status === 'connected' ? 'badge-success' : 'badge-warning'}`}>{DEMO_MODE ? 'Synthetic demo source' : src.id === 'truelancer' && src.automated_discovery_available ? 'ScraperAPI ready' : src.id === 'truelancer' ? 'Setup required' : src.integration_status === 'connected' ? 'Connected' : src.integration_status === 'manual_fallback' ? 'Manual workflow' : src.integration_status === 'disabled' ? 'Disabled' : src.integration_status === 'planned' ? 'Planned' : 'Status unavailable'}</span>
                             </div>
                             <p className="muted-text">{src.base_url}</p>
                             <div className="project-meta-list">
                               {DEMO_MODE ? <><p><strong>Scraping Type:</strong> {src.scraping_type || 'HTML / JSON'}</p><p><strong>Interval:</strong> {src.frequency_minutes ? `${src.frequency_minutes} mins` : 'On-demand'}</p></> : <p><strong>Discovery capability:</strong> {src.capabilities?.discover_opportunities || 'Unavailable'}</p>}
+                              {!DEMO_MODE && src.id === 'truelancer' && !src.automated_discovery_available && src.automated_discovery_reason && <p className="muted-text">{src.automated_discovery_reason}</p>}
                               <p><strong>Interval:</strong> {src.frequency_minutes ? `${src.frequency_minutes} mins` : 'On-demand'}</p>
                             </div>
                           </div>
@@ -2483,6 +2549,23 @@ function App() {
                   </div>
                 )}
               </section>
+
+              {fetchError && <StatusBanner type="error" message={fetchError} onDismiss={() => setFetchError('')} dismissLabel="Dismiss discovery result" />}
+              {successMessage && <StatusBanner type="success" message={successMessage} onDismiss={() => setSuccessMessage('')} />}
+              {lastFetchResult && !DEMO_MODE && <div className="fetch-summary-grid" aria-label="Manual fetch summary">
+                <div className="fetch-metric"><span>Run Status</span><strong>{lastFetchResult.run_status}</strong></div>
+                <div className="fetch-metric"><span>Listings Examined</span><strong>{lastFetchResult.records_examined}</strong></div>
+                <div className="fetch-metric"><span>Valid Listings</span><strong>{lastFetchResult.records_extracted}</strong></div>
+                <div className="fetch-metric"><span>Persisted / Reused</span><strong>{lastFetchResult.records_persistence_succeeded}</strong></div>
+                <div className="fetch-metric"><span>Persistence Failures</span><strong>{lastFetchResult.records_persistence_failed}</strong></div>
+                <div className="fetch-metric"><span>Matched Filters</span><strong>{lastFetchResult.records_matching_filters}</strong></div>
+                <div className="fetch-metric"><span>Eligibility eligible / pending / ineligible</span><strong>{lastFetchResult.records_eligibility_eligible ?? 'Not reported'} / {lastFetchResult.records_eligibility_pending ?? 'Not reported'} / {lastFetchResult.records_eligibility_ineligible ?? 'Not reported'}</strong></div>
+                <div className="fetch-metric"><span>Qualification approved / pending / rejected</span><strong>{lastFetchResult.records_qualification_approved ?? 'Not reported'} / {lastFetchResult.records_qualification_pending ?? 'Not reported'} / {lastFetchResult.records_qualification_rejected ?? 'Not reported'}</strong></div>
+                <div className="fetch-metric"><span>Automatic promotions</span><strong>{lastFetchResult.records_automatically_promoted ?? 'Not reported'}</strong></div>
+                <div className="fetch-metric"><span>Evaluations saved</span><strong>{lastFetchResult.records_qualification_persisted ?? 'Not reported'}</strong></div>
+                <div className="fetch-metric"><span>Existing evaluations preserved</span><strong>{lastFetchResult.records_qualification_existing_preserved ?? 'Not reported'}</strong></div>
+                <div className="fetch-metric"><span>Qualification write failures</span><strong>{lastFetchResult.records_qualification_persistence_failed ?? 'Not reported'}</strong></div>
+              </div>}
 
               {!DEMO_MODE && <section className="panel" aria-label="Platform outcome performance">
                 <div className="panel-header">
@@ -2562,7 +2645,7 @@ function App() {
                 <p className="muted-text">
                   {DEMO_MODE
                     ? <>Local demo status: <strong>disabled</strong>. No schedules are stored or executed.</>
-                    : <>Schedule timezone: <strong>{schedulerStatus.default_timezone || 'Asia/Kolkata'}</strong>. Saved schedules are persistent and their next run is calculated by the backend.{!schedulerStatusLoading && !schedulerStatusError && !schedulerStatus.scheduler_enabled && ' Background execution remains paused until SCHEDULER_ENABLED=true is configured on the backend.'}</>}
+                    : <>Schedule timezone: <strong>{schedulerStatus.default_timezone || 'Asia/Kolkata'}</strong>. Saved schedules are persistent and their next run is calculated by the backend.{!schedulerStatusLoading && !schedulerStatusError && !schedulerStatus.scheduler_enabled && ' Background execution remains paused until the tenant-scoped automation schema, organization policy, approved actions, and persistent worker are active.'}</>}
                 </p>
                 {schedulerStatusError && <p className="error-text" role="alert">{schedulerStatusError}</p>}
                 {schedulesUnavailable && (
@@ -2905,7 +2988,7 @@ function App() {
 
                 {!DEMO_MODE ? (
                   <p className="muted-text" role="status">
-                    Organization-scoped scraping run history is not available in this workspace. Manual opportunity intake remains available; live automated discovery and its run ledger are gated.
+                    Organization-scoped scraping run history is not available. Authorized on-demand discovery status is shown by the backend capability response on the Sources and Automation pages.
                   </p>
                 ) : <>
                 <p className="muted-text">These are process-local fixture and synthetic-discovery records; no external scraping was performed.</p>
@@ -3093,6 +3176,7 @@ function App() {
           {activePage === 'automation' && (
             <AutomationSettingsPage
               api={api}
+              currentUser={currentUser}
               isAdmin={isAdmin}
               demoMode={DEMO_MODE}
               fetchingTruelancer={fetchingTruelancer}
@@ -3100,8 +3184,11 @@ function App() {
               fetchError={fetchError}
               onDismissFetchError={() => setFetchError('')}
               onManualFetch={handleManualTruelancerFetch}
-              liveDiscoveryEnabled={LIVE_TRUELANCER_DISCOVERY_UI_ENABLED}
+              liveDiscoveryEnabled={liveDiscoveryEnabled}
+              liveDiscoveryReason={truelancerSource?.automated_discovery_reason || ''}
+              liveDiscoveryMaxPages={truelancerSource?.automated_discovery_max_pages || 1}
               onSourcesChanged={fetchSources}
+              onRefreshSchedules={fetchSchedules}
               onOpenScheduler={() => setActivePage('scheduler')}
               schedulerStatus={schedulerStatus}
               schedulerStatusLoading={schedulerStatusLoading}
@@ -3177,7 +3264,7 @@ function App() {
         </main>
       </div>
 
-      {isLoggedIn && <ChatbotWidget key={currentUser?.id || 'user'} api={api} demoMode={DEMO_MODE} readOnly={currentUser?.role === 'viewer'} currentUser={currentUser} />}
+      {isLoggedIn && <ChatbotWidget key={currentUser?.id || 'user'} api={api} demoMode={DEMO_MODE} readOnly={currentUser?.role === 'viewer'} currentUser={currentUser} hideWhenFullPage={activePage === 'assistant'} />}
 
       {TENANT_WORKSPACE_ENABLED && selectedProject && (
         <ProjectDetailModal

@@ -146,7 +146,7 @@ def test_himalayas_discovery_is_bounded_admin_only_and_queues_all_valid_records(
     assert body["records_persistence_succeeded"] == 2
     assert body["records_newly_persisted"] is None
     assert body["records_skipped_duplicate_in_batch"] == 2
-    assert body["qualification_status"] == "not_run_until_canonical_review_and_configuration"
+    assert body["qualification_status"] == "screened_pending_persistence"
     assert body["outcome_ledger_status"] == "disabled"
     assert body["review_status"] == "pending_review"
     queued = body["queued_opportunities"]
@@ -154,7 +154,7 @@ def test_himalayas_discovery_is_bounded_admin_only_and_queues_all_valid_records(
     assert queued[0]["source_name"] == "Himalayas"
     assert queued[0]["application_link"].endswith("synthetic-relevant")
     assert queued[0]["classification_confidence"] == 0.82
-    assert queued[0]["qualification_status"] == "not_evaluated"
+    assert queued[0]["qualification_status"] == "pending"
     assert queued[0]["is_assignable"] is False
     assert queued[1]["company_relevance"] == "pending"
 
@@ -348,7 +348,7 @@ def test_truelancer_discovery_requires_scraperapi_gate_and_queues_only_private_i
     assert body["records_persistence_failed"] == 0
     assert body["run_status"] == "partial_success"
     assert body["review_status"] == "pending_review"
-    assert body["qualification_status"] == "not_run_until_canonical_review_and_configuration"
+    assert body["qualification_status"] == "screened_pending_persistence"
 
 
 def test_truelancer_discovery_fails_closed_when_provider_configuration_is_missing(monkeypatch):

@@ -39,8 +39,12 @@ def test_demo_login_and_actual_router_reads_are_synthetic_and_authenticated(demo
         "id": "demo-opportunity-1",
         "title": "Synthetic approved React and FastAPI dashboard",
         "category": "Web",
+        "record_type": "opportunity",
+        "status": "",
+        "stage": "",
         "required_technologies": ["React", "FastAPI", "Python"],
         "qualification_status": "approved",
+        "summary": "",
     }]
     escalation = demo_client.post("/chat", headers=headers, json={"message": "Can you commit to a fixed price quote?"})
     assert escalation.status_code == 200, escalation.text

@@ -7,6 +7,15 @@ function display(value) {
   return String(value);
 }
 
+function qualificationLabel(row) {
+  const value = display(row?.qualification_status);
+  if (["approved", "rejected"].includes(String(row?.qualification_status || "").toLowerCase())
+      && row?.qualification_persistence_status !== "saved") {
+    return `${value} (screening only)`;
+  }
+  return value;
+}
+
 function intakePayload(row) {
   return row && row.payload && typeof row.payload === 'object' ? row.payload : {};
 }
@@ -29,6 +38,9 @@ export default function DiscoveredIntakePage({ api, demoMode = false, refreshKey
   const [manualBusy, setManualBusy] = useState(false);
   const [manualResult, setManualResult] = useState('');
   const [manualError, setManualError] = useState('');
+  const [promotionBusy, setPromotionBusy] = useState(false);
+  const [promotionResult, setPromotionResult] = useState(null);
+  const [promotionError, setPromotionError] = useState('');
 
   const loadIntakes = useCallback(async () => {
     if (demoMode) {
@@ -119,6 +131,91 @@ export default function DiscoveredIntakePage({ api, demoMode = false, refreshKey
     }
   };
 
+  const evaluatePromoted = async (association, intakeId) => {
+    const response = await api.post(
+      `/platforms/associations/${encodeURIComponent(association.id)}/qualification/evaluate`,
+      { idempotency_key: `promotion-evaluate:${intakeId}` }
+    );
+
+    if (!response?.association?.id ||
+        response.association.id !== association.id) {
+      throw new Error('Qualification was not confirmed.');
+    }
+
+    setPromotionResult({
+      association: response.association,
+      intakeId,
+      persisted: response.qualification_persisted === true,
+      evaluated: true,
+      evaluation: response.evaluation
+    });
+  };
+
+  const promoteAndEvaluate = async (row) => {
+    if (promotionBusy || !row.promotion_available) return;
+
+    if (!window.confirm(
+      'Link this reviewed public listing and evaluate it using company qualification criteria?'
+    )) return;
+
+    setPromotionBusy(true);
+    setPromotionResult(null);
+    setPromotionError('');
+
+    let linked = false;
+
+    try {
+      const response = await api.post(
+        `/platforms/intakes/${encodeURIComponent(row.id)}/promote`,
+        { idempotency_key: `promote:${row.id}` }
+      );
+
+      if (!response?.association?.id ||
+          response.review_status !== 'linked_to_canonical_project') {
+        throw new Error('Opportunity linking was not confirmed.');
+      }
+
+      linked = true;
+
+      setPromotionResult({
+        association: response.association,
+        intakeId: row.id,
+        evaluated: false
+      });
+
+      await evaluatePromoted(response.association, row.id);
+
+    } catch (err) {
+      setPromotionError(
+        (linked ? 'Listing linked; qualification not confirmed. ' : '') +
+        (err?.message || 'Unable to complete review.')
+      );
+    } finally {
+      if (linked) await loadIntakes();
+      setPromotionBusy(false);
+    }
+  };
+
+  const retryPromotionEvaluation = async () => {
+    if (!promotionResult?.association?.id || promotionBusy) return;
+
+    setPromotionBusy(true);
+    setPromotionError('');
+
+    try {
+      await evaluatePromoted(
+        promotionResult.association,
+        promotionResult.intakeId
+      );
+    } catch (err) {
+      setPromotionError(
+        err?.message || 'Qualification not confirmed.'
+      );
+    } finally {
+      setPromotionBusy(false);
+    }
+  };
+
   if (demoMode) {
     return (
       <section className="panel" aria-labelledby="discovered-intake-heading">
@@ -132,7 +229,7 @@ export default function DiscoveredIntakePage({ api, demoMode = false, refreshKey
     <div className="discovered-intake-page" data-testid="discovered-intake-page">
       {currentUser?.role === 'admin' && <section className="panel" aria-labelledby="manual-intake-heading">
         <h2 id="manual-intake-heading">Add a listing to private review</h2>
-        <p className="muted-text">Admin-submitted listings are stored as private Truelancer intake. They are not published, qualified, or assignable automatically.</p>
+        <p className="muted-text">Manually submitted listings remain private for review. They are not automatically linked, qualified, or assigned.</p>
         <form onSubmit={submitManualIntake}>
           <div className="form-group"><label htmlFor="manual-intake-title">Project title</label><input id="manual-intake-title" value={manualTitle} onChange={(event) => setManualTitle(event.target.value)} required maxLength={300} /></div>
           <div className="form-group"><label htmlFor="manual-intake-url">Original listing URL</label><input id="manual-intake-url" type="url" value={manualUrl} onChange={(event) => setManualUrl(event.target.value)} required placeholder="https://www.truelancer.com/freelance-project/..." /></div>
@@ -146,12 +243,59 @@ export default function DiscoveredIntakePage({ api, demoMode = false, refreshKey
         <div className="panel-header">
           <div>
             <h2 id="discovered-intake-heading" className="panel-title">Private discovered listings</h2>
-            <p className="muted-text">Listings are scoped to your organization and stay private until an Admin reviews them. They are not canonical projects, qualified leads, or assignable records.</p>
+            <p className="muted-text">Automated discovery saves valid listings to private intake first. When the server gates and your active rubric allow it, eligible listings matching the requested filters are linked and qualified automatically. Incomplete or ineligible listings stay private and cannot be assigned.</p>
           </div>
           <div className="count-badge" aria-label={`${filteredItems.length} matching listings`}>
             {filteredItems.length} / {items.length}
           </div>
         </div>
+
+        {promotionError && (
+          <StatusBanner type="error" message={promotionError} />
+        )}
+
+        {promotionResult && (
+          <div className="panel" role="status"
+               style={{ marginBottom: '1rem' }}>
+
+            <strong>Organization opportunity linked</strong>
+
+            <p>
+              {promotionResult.persisted
+                ? 'Qualification saved.'
+                : promotionResult.evaluated
+                  ? 'Evaluation was not persisted.'
+                  : 'Qualification not yet confirmed.'}
+            </p>
+
+            <p>
+              Status: {display(promotionResult.association.qualifying_status)}
+            </p>
+
+            <p>
+              Score: {display(promotionResult.association.qualification_score)}
+            </p>
+
+            <p>
+              Priority: {display(
+                promotionResult.evaluation?.qualification?.priority
+              )}
+            </p>
+
+            {!promotionResult.persisted && (
+              <button type="button"
+                      className="secondary-btn"
+                      disabled={promotionBusy}
+                      onClick={retryPromotionEvaluation}>
+                Retry evaluation
+              </button>
+            )}
+
+            <a href="/projects/qualified">
+              Open Qualified Leads
+            </a>
+          </div>
+        )}
 
         <div className="discovered-filter-grid">
           <div className="form-group">
@@ -228,11 +372,41 @@ export default function DiscoveredIntakePage({ api, demoMode = false, refreshKey
                     <div><dt>Budget</dt><dd>{display(payload.budget)} {payload.currency || ''}</dd></div>
                     <div><dt>Deadline</dt><dd>{display(payload.deadline)}</dd></div>
                     <div><dt>Availability</dt><dd>{display(payload.availability)}</dd></div>
-                    <div><dt>Eligibility</dt><dd>Not evaluated</dd></div>
-                    <div><dt>Commercial qualification</dt><dd>Not evaluated</dd></div>
+                    <div><dt>Eligibility</dt><dd>{display(row.eligibility_status)}</dd></div>
+                    <div><dt>Commercial qualification</dt><dd>{qualificationLabel(row)}</dd></div>
+                    <div><dt>Qualification score</dt><dd>
+                      {row.qualification_score === null || row.qualification_score === undefined
+                        ? (row.qualification_status === 'not_evaluated' ? 'Not evaluated' : 'Pending evidence')
+                        : `${row.qualification_score}${row.qualification_persistence_status === 'saved' ? '' : ' (screening only)'}`}
+                    </dd></div>
+                    <div><dt>Priority</dt><dd>
+                      {display(row.qualification_priority || row.qualification_evaluation?.qualification?.preliminary_priority_bands?.join(', '))}
+                    </dd></div>
+                    {row.preliminary_rank && <div><dt>Preliminary rank</dt><dd>#{row.preliminary_rank} by known-evidence score floor</dd></div>}
                   </dl>
+                  {row.qualification_evaluation?.qualification?.missing_evidence?.length > 0 && (
+                    <p className="muted-text" aria-label="Missing qualification evidence">
+                      Preliminary ranking only. Evidence needed: {row.qualification_evaluation.qualification.missing_evidence.join(', ')}.
+                      {row.qualification_evaluation.evidence_context?.preliminary_screening && (
+                        <> Possible score range: {row.qualification_evaluation.evidence_context.preliminary_screening.minimum_possible_score}–{row.qualification_evaluation.evidence_context.preliminary_screening.maximum_possible_score}.</>
+                      )}
+                    </p>
+                  )}
                   {relevanceResult.reasons?.map((reason) => <small className="muted-text" key={reason}>{reason}</small>)}
                   {payload.original_url && <a href={payload.original_url} target="_blank" rel="noreferrer">Open source listing</a>}
+                  {currentUser?.role === 'admin'
+                    && row.promotion_available === true && (
+                    <button
+                      type="button"
+                      className="primary-btn"
+                      disabled={promotionBusy}
+                      onClick={() => promoteAndEvaluate(row)}
+                    >
+                      {promotionBusy
+                        ? 'Processing...'
+                        : 'Review & evaluate'}
+                    </button>
+                  )}
                   <p className="private-intake-note">Private review intake · not assignable</p>
                 </article>
               );

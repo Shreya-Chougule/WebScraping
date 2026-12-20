@@ -27,7 +27,7 @@ function mockApi(overrides = {}) {
 test('Knowledge Base screen loads actual document list and version endpoint', async () => {
   const api = mockApi();
   render(<BusinessModulePage module="knowledge" api={api} currentUser={{ role: 'admin' }} demoMode />);
-  expect(await screen.findByText('Synthetic guide')).toBeInTheDocument();
+  expect(await screen.findByRole('button', { name: /Synthetic guide/ })).toBeInTheDocument();
   fireEvent.click(screen.getByRole('button', { name: 'Load document versions' }));
   await waitFor(() => expect(api.get).toHaveBeenCalledWith('/knowledge/documents/doc-1/versions'));
   expect(await screen.findByText(/Loaded 1 document version/)).toBeInTheDocument();
@@ -48,7 +48,8 @@ test('assistant source link opens the authorized document and requested version 
   render(<BusinessModulePage module="knowledge" api={api} currentUser={{ role: 'employee' }} demoMode={false} />);
   await waitFor(() => expect(api.get).toHaveBeenCalledWith('/knowledge/documents/doc-1'));
   expect(await screen.findByText(/Opened the source document and its available version history/)).toBeInTheDocument();
-  expect(screen.getByText(/"selected_version"/)).toBeInTheDocument();
+  expect(screen.getAllByText('View details').length).toBeGreaterThan(0);
+  expect(screen.queryByText(/"selected_version"/)).not.toBeInTheDocument();
   window.history.pushState({}, '', priorPath || '/');
 });
 

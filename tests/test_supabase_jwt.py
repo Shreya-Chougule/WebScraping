@@ -63,6 +63,28 @@ def test_jwt_configuration_accepts_https_project_settings(monkeypatch):
     validate_supabase_jwt_configuration()
 
 
+def test_jwt_configuration_allows_loopback_http_only_in_development(monkeypatch):
+    monkeypatch.setenv("ENVIRONMENT", "development")
+    monkeypatch.setenv("SUPABASE_URL", "http://127.0.0.1:54321")
+    monkeypatch.delenv("SUPABASE_JWKS_URL", raising=False)
+    monkeypatch.delenv("SUPABASE_JWT_ISSUER", raising=False)
+
+    validate_supabase_jwt_configuration()
+
+
+@pytest.mark.parametrize("variable,value", [
+    ("SUPABASE_JWKS_URL", "http://example.test/jwks"),
+    ("SUPABASE_JWT_ISSUER", "http://example.test/auth/v1"),
+])
+def test_jwt_configuration_rejects_non_loopback_http_even_in_development(monkeypatch, variable, value):
+    monkeypatch.setenv("ENVIRONMENT", "development")
+    monkeypatch.setenv("SUPABASE_URL", "https://unit.test")
+    monkeypatch.setenv(variable, value)
+
+    with pytest.raises(SupabaseTokenError):
+        validate_supabase_jwt_configuration()
+
+
 @pytest.mark.parametrize("variable,value", [
     ("SUPABASE_JWKS_URL", "http://unit.test/jwks"),
     ("SUPABASE_JWT_ISSUER", "http://unit.test/auth/v1"),

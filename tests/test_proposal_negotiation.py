@@ -149,6 +149,10 @@ def test_proposal_update():
         actor_role="employee",
     )
     assert updated.title == "Updated Proposal"
+    assert updated.current_version == 2
+    versions = service.list_versions(proposal.id)
+    assert versions.total == 2
+    assert versions.versions[-1].snapshot["title"] == "Updated Proposal"
 
 
 def test_proposal_version_creation_and_preservation():
@@ -216,6 +220,28 @@ def test_pricing_line_items_and_decimal_calculation():
     assert summary.taxable_amount == Decimal("180.00")
     assert summary.tax_amount == Decimal("18.00")
     assert summary.final_total == Decimal("198.00")
+
+
+def test_pricing_draft_write_keeps_metadata_and_lines_atomic_on_version_conflict():
+    repo, _, service, deal = build_harness()
+    proposal = create_proposal(service, deal)
+    service.put_pricing(
+        proposal.id,
+        PricingRequest(line_items=[PricingLineItemCreate(item_name="Design", unit_price=Decimal("250"))]),
+        actor_user_id="emp-001",
+        actor_role="employee",
+    )
+    prior_proposal = repo.get_proposal(proposal.id)
+    prior_lines = repo.list_pricing_lines(proposal.id, version=proposal.current_version)
+
+    with pytest.raises(Exception):
+        repo.save_pricing_draft_atomic(
+            proposal.id, proposal.current_version + 1, "EUR", "hourly", []
+        )
+
+    assert repo.get_proposal(proposal.id).currency == prior_proposal.currency
+    assert repo.get_proposal(proposal.id).pricing_type == prior_proposal.pricing_type
+    assert repo.list_pricing_lines(proposal.id, version=proposal.current_version) == prior_lines
 
 
 def test_discount_validation():
@@ -401,6 +427,18 @@ def test_counteroffer_creation_acceptance_rejection_and_revision():
         actor_user_id="emp-001",
         actor_role="employee",
     )
+    assert service.get_negotiation(negotiation.id).status == NegotiationStatus.COUNTEROFFER_SUBMITTED
+    internal_draft = service.create_counteroffer(
+        negotiation.id,
+        CounterofferCreate(
+            original_amount=Decimal("1000"), counteroffer_amount=Decimal("950"),
+            reason="Internal draft for independent review", submitted_by_party="company",
+            idempotency_key="company-counteroffer-draft",
+        ),
+        actor_user_id="emp-001", actor_role="employee",
+    )
+    assert internal_draft.status == CounterofferStatus.PENDING_REVIEW
+    assert service.get_negotiation(negotiation.id).status == NegotiationStatus.UNDER_INTERNAL_REVIEW
     accepted = service.accept_counteroffer(
         counter.id,
         CounterofferActionRequest(comments="Accepted"),

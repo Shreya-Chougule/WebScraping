@@ -127,6 +127,44 @@ class NotificationRecipientResolver:
             )
         return tuple(resolved.values())
 
+    def authorized_escalation_targets(
+        self, *, context: TrustedBusinessContext, recipient_role: str | None = None,
+    ) -> tuple[NotificationRecipient, ...]:
+        """Return active same-organization recipients
+        with the explicit escalation capability. This is selection metadata;
+        the persistence RPC independently rechecks the capability.
+        """
+        ctx = require_context(context)
+        allowed_roles = {"admin", "team_manager", "employee"}
+        if recipient_role is not None and recipient_role not in allowed_roles:
+            raise ValueError("Unsupported escalation recipient role.")
+        rows = self._directory.list_recipients(ctx.organization_id)
+        requested = []
+        for row in rows:
+            role = str(row.get("role", "")).strip().lower()
+            if (row.get("organization_id") != ctx.organization_id
+                    or row.get("status") != "active"
+                    or role not in allowed_roles
+                    or (recipient_role is not None and role != recipient_role)
+                    or "escalation_recipient" not in (row.get("capabilities") or ())):
+                continue
+            team_values = row.get("team_ids") or ()
+            if not isinstance(team_values, (tuple, list, set, frozenset)):
+                raise NotificationRecipientUnavailable("Recipient team membership is malformed.")
+            teams = frozenset(str(value) for value in team_values)
+            if ctx.role == "team_manager" and not (teams & ctx.team_ids):
+                continue
+            user_id = row.get("user_id")
+            if isinstance(user_id, str) and user_id:
+                requested.append(user_id)
+        resolved = self.resolve(context=ctx, event_kind="escalation", requested_user_ids=requested)
+        return tuple(sorted(resolved, key=lambda item: (
+            0 if item.role.strip().lower() == "admin" else
+            1 if item.role.strip().lower() == "team_manager" else 2, item.user_id,
+        ))) if recipient_role is None else tuple(
+            item for item in resolved if item.role.strip().lower() == recipient_role
+        )
+
 
 def dispatch_resolved_notification(
     *,

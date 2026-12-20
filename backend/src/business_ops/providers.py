@@ -6,6 +6,9 @@ clients nor activate scraping or outbound communication.
 
 from __future__ import annotations
 
+import os
+import re
+import requests
 from typing import Any, Mapping, Optional, Protocol, Sequence
 
 from .authorization import require_context
@@ -13,6 +16,9 @@ from .context import TrustedBusinessContext
 from .contracts import OrganizationOpportunityReference
 from .models import (
     AvailabilityStatus,
+    CommunicationChannel,
+    DeliveryResult,
+    DeliveryStatus,
     PlatformCapabilityDecision,
     QualifiedOpportunityInfo,
     TeamMemberInfo,
@@ -21,6 +27,75 @@ from .models import (
 
 class ProviderUnavailable(RuntimeError):
     """A required authoritative provider is missing or unavailable."""
+
+
+class ResendEmailDeliveryAdapter:
+    """Server-side Resend adapter with one-shot, idempotent provider requests.
+
+    The business service still enforces verified recipient, opt-out, approval,
+    channel policy and the external-dispatch feature gate. HTTP 2xx means the
+    provider accepted the message; it is not evidence of inbox delivery.
+    """
+
+    channel = CommunicationChannel.EMAIL
+    supports_idempotency = True
+    _EMAIL = re.compile(r"^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$")
+
+    def __init__(self, *, api_key: str, from_email: str, timeout: float = 12.0, post=None) -> None:
+        if not api_key or not from_email or not 2 <= timeout <= 30:
+            raise ValueError("A valid server email provider configuration is required.")
+        if not self._EMAIL.fullmatch(from_email.strip()):
+            raise ValueError("A valid configured sender address is required.")
+        self._api_key = api_key
+        self._from_email = from_email.strip()
+        self._timeout = timeout
+        self._post = post or requests.post
+
+    def send(self, *, recipient: str, subject: str | None, body: str,
+             metadata: dict[str, str] | None = None) -> DeliveryResult:
+        recipient = recipient.strip() if isinstance(recipient, str) else ""
+        idempotency_key = str((metadata or {}).get("idempotency_key") or "").strip()
+        if not self._EMAIL.fullmatch(recipient) or not subject or not body.strip():
+            raise ProviderUnavailable("The verified email payload is incomplete.")
+        if not 8 <= len(idempotency_key) <= 200:
+            raise ProviderUnavailable("A stable delivery idempotency key is required.")
+        try:
+            response = self._post(
+                "https://api.resend.com/emails",
+                headers={"Authorization": f"Bearer {self._api_key}", "Idempotency-Key": idempotency_key},
+                json={"from": self._from_email, "to": [recipient], "subject": subject, "text": body},
+                timeout=self._timeout,
+            )
+        except requests.RequestException as exc:
+            raise ProviderUnavailable("The email provider did not confirm acceptance.") from exc
+        if not 200 <= int(getattr(response, "status_code", 0)) < 300:
+            raise ProviderUnavailable("The email provider rejected the message.")
+        try:
+            payload = response.json()
+        except (ValueError, AttributeError) as exc:
+            raise ProviderUnavailable("The email provider returned an invalid acceptance response.") from exc
+        message_id = payload.get("id") if isinstance(payload, dict) else None
+        if not isinstance(message_id, str) or not message_id.strip():
+            raise ProviderUnavailable("The email provider did not return an acceptance reference.")
+        return DeliveryResult(
+            delivered=True,
+            delivery_status=DeliveryStatus.SENT,
+            external_message_id=message_id[:200],
+            detail="The provider accepted the email for delivery; inbox delivery is not yet confirmed.",
+            is_dry_run=False,
+        )
+
+
+def configured_email_delivery_adapters(environ: Mapping[str, str] | None = None) -> dict:
+    """Resolve only an explicitly selected provider; keep all secrets server-side."""
+    values = environ if environ is not None else os.environ
+    if str(values.get("OUTBOUND_EMAIL_PROVIDER", "")).strip().casefold() != "resend":
+        return {}
+    api_key = str(values.get("RESEND_API_KEY", "")).strip()
+    from_email = str(values.get("RESEND_FROM_EMAIL", "")).strip()
+    if not api_key or not from_email:
+        return {}
+    return {CommunicationChannel.EMAIL: ResendEmailDeliveryAdapter(api_key=api_key, from_email=from_email)}
 
 
 class ActiveMembershipDirectory(Protocol):
@@ -123,6 +198,12 @@ class ContextualTeamProvider:
                 is_eligible=bool(eligibility["is_eligible"]),
                 current_workload=int(workload["current_workload"]),
                 max_workload=int(workload["max_workload"]),
+            skills=(
+                list(eligibility["skills"])
+                if isinstance(eligibility.get("skills"), (list, tuple))
+                and all(isinstance(skill, str) for skill in eligibility["skills"])
+                else None
+            ),
             ))
         return result
 
@@ -309,8 +390,11 @@ class SupabaseBusinessDirectory:
                      for row in rows)
 
     def get_eligibility(self, organization_id: str, user_id: str) -> Mapping[str, Any]:
+        workforce_columns = "organization_id,user_id,availability,capacity,current_workload"
+        if os.getenv("WORKFORCE_SKILLS_ENABLED", "false").strip().lower() == "true":
+            workforce_columns += ",skills"
         rows = self._rows(self._client.table("organization_workforce_settings")
-            .select("organization_id,user_id,availability,capacity,current_workload")
+            .select(workforce_columns)
             .eq("organization_id", organization_id).eq("user_id", user_id).limit(1).execute())
         if not rows:
             return {"organization_id": organization_id, "user_id": user_id,
@@ -413,6 +497,7 @@ class SupabaseQualifiedOpportunitySource:
             eligibility_status=str(row.get("eligibility_status", "pending")),
             qualifying_status=str(row.get("qualifying_status", "pending")),
             commercial_fit_score=float(row["qualification_score"]) if row.get("qualification_score") is not None else None,
+            required_technologies=list(project.get("required_technologies") or []),
             source_name=None,
             is_qualified=row.get("qualifying_status") == "approved",
         )

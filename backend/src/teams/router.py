@@ -23,7 +23,7 @@ from typing import List, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 try:
     from backend.auth import CurrentUser, require_authenticated
@@ -62,6 +62,7 @@ class TeamMembershipResponse(BaseModel):
 class InvitationCreate(BaseModel):
     email: str = Field(min_length=3, max_length=254)
     role: Literal["employee", "team_manager", "viewer"]
+    team_id: UUID | None = None
 
 
 class MembershipChange(BaseModel):
@@ -72,6 +73,23 @@ class MembershipChange(BaseModel):
 class WorkforceSettingsUpdate(BaseModel):
     availability: Literal["available", "unavailable"]
     capacity: int = Field(ge=0)
+    skills: List[str] | None = Field(default=None, max_length=30)
+
+    @field_validator("skills")
+    @classmethod
+    def normalize_skills(cls, value: List[str] | None) -> List[str] | None:
+        if value is None:
+            return None
+        result: list[str] = []
+        seen: set[str] = set()
+        for skill in value:
+            clean = " ".join(skill.split())
+            if not clean or len(clean) > 60 or any(ord(character) < 32 for character in clean):
+                raise ValueError("Each skill must contain 1 to 60 printable characters.")
+            if clean.casefold() not in seen:
+                seen.add(clean.casefold())
+                result.append(clean)
+        return result
 
 
 class MembershipAdminRecord(BaseModel):
@@ -90,6 +108,7 @@ class InvitationAdminRecord(BaseModel):
     status: str
     expires_at: str | None = None
     created_at: str | None = None
+    team_id: str | None = None
 
 
 class WorkforceRecord(BaseModel):
@@ -99,6 +118,8 @@ class WorkforceRecord(BaseModel):
     availability: Literal["available", "unavailable"]
     capacity: int = Field(ge=0)
     current_workload: int = Field(ge=0)
+    skills: List[str] | None = None
+    skills_enabled: bool = False
 
 
 class TeamCreate(BaseModel):
@@ -125,6 +146,16 @@ def _get_trusted_context(
 def _require_admin(ctx: TrustedBusinessContext) -> None:
     if ctx.role != "admin":
         raise HTTPException(status_code=403, detail="Organization administrator access is required.")
+
+
+def _workforce_skills_enabled() -> bool:
+    import os
+    return os.getenv("WORKFORCE_SKILLS_ENABLED", "false").strip().lower() == "true"
+
+
+def _team_manager_invitations_enabled() -> bool:
+    import os
+    return os.getenv("TEAM_MANAGER_INVITATION_WORKFLOW_ENABLED", "false").strip().lower() == "true"
 
 
 def _membership_repository():
@@ -223,6 +254,7 @@ def list_team_management_directory(ctx: TrustedBusinessContext = Depends(_get_tr
     try:
         result = _team_management_repository().admin_directory(ctx)
         result["writes_enabled"] = _team_writes_enabled()
+        result["team_manager_invitations_enabled"] = _team_manager_invitations_enabled()
         return result
     except HTTPException:
         raise
@@ -336,10 +368,12 @@ def create_invitation(
     """
     _require_admin(ctx)
     if payload.role == "team_manager":
-        raise HTTPException(
-            status_code=409,
-            detail="Team Manager invitations are unavailable until an approved team assignment workflow exists.",
-        )
+        if not _team_manager_invitations_enabled():
+            raise HTTPException(status_code=409, detail="Team Manager invitations are paused until the reviewed database migration is activated.")
+        if payload.team_id is None:
+            raise HTTPException(status_code=422, detail="Choose the team this Team Manager will manage.")
+    elif payload.team_id is not None:
+        raise HTTPException(status_code=422, detail="A team can be selected only for a Team Manager invitation.")
     email = payload.email.strip().lower()
     if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email):
         raise HTTPException(status_code=422, detail="Enter a valid email address.")
@@ -351,6 +385,7 @@ def create_invitation(
             context=ctx,
             email=email,
             role=payload.role,
+            team_id=str(payload.team_id) if payload.team_id else None,
             token_digest=hashlib.sha256(token.encode("ascii")).hexdigest(),
             expires_at=expires_at.isoformat(),
             correlation_id=_correlation_id(request_id),
@@ -364,6 +399,7 @@ def create_invitation(
         "id": invitation_id,
         "email": email,
         "role": payload.role,
+        "team_id": str(payload.team_id) if payload.team_id else None,
         "expires_at": expires_at.isoformat(),
         "invitation_token": token,
         "delivery": "manual_copy",
@@ -427,16 +463,34 @@ def change_membership(
 
 @router.get("/workforce", response_model=List[WorkforceRecord])
 def list_workforce(ctx: TrustedBusinessContext = Depends(_get_trusted_context)):
-    """Read active employee availability and workload within this organization."""
-    _require_admin(ctx)
+    """Read Admin-wide or Team Manager-scoped employee availability and skills."""
     from backend.organization_membership import list_organization_memberships
 
+    if ctx.role not in {"admin", "team_manager"}:
+        raise HTTPException(status_code=403, detail="Workforce management authority is required.")
     repository = _membership_repository()
+    if ctx.role == "team_manager":
+        if not _workforce_skills_enabled():
+            raise HTTPException(status_code=503, detail="Managed-team workforce access is unavailable until the reviewed skill-profile migration is activated.")
+        try:
+            rows = repository.workforce_directory(ctx)
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail="Managed-team workforce is unavailable.") from exc
+        return [{
+            "user_id": row["user_id"], "email": row.get("email"),
+            "full_name": row.get("full_name"), "availability": row["availability"],
+            "capacity": row["capacity"], "current_workload": row["current_workload"],
+            "skills": list(row["skills"]) if isinstance(row.get("skills"), list) else None,
+            "skills_enabled": True,
+        } for row in rows]
+    _require_admin(ctx)
     members = list_organization_memberships(repository, ctx.organization_id)
     employees = [row for row in members if row["role"] == "employee" and row["status"] == "active"]
     user_ids = [row["user_id"] for row in employees]
     try:
-        settings = repository.workforce_settings(ctx.organization_id, user_ids)
+        settings = repository.workforce_settings(
+            ctx.organization_id, user_ids, include_skills=_workforce_skills_enabled()
+        )
     except Exception as exc:
         raise HTTPException(status_code=503, detail="Employee availability is unavailable.") from exc
     by_user = {}
@@ -452,6 +506,13 @@ def list_workforce(ctx: TrustedBusinessContext = Depends(_get_trusted_context)):
             "availability": by_user.get(member["user_id"], {}).get("availability", "unavailable"),
             "capacity": by_user.get(member["user_id"], {}).get("capacity", 0),
             "current_workload": by_user.get(member["user_id"], {}).get("current_workload", 0),
+            "skills": (
+                list(by_user[member["user_id"]]["skills"])
+                if _workforce_skills_enabled()
+                and isinstance(by_user.get(member["user_id"], {}).get("skills"), list)
+                else None
+            ),
+            "skills_enabled": _workforce_skills_enabled(),
         }
         for member in employees
     ]
@@ -463,22 +524,46 @@ def update_workforce(
     payload: WorkforceSettingsUpdate,
     ctx: TrustedBusinessContext = Depends(_get_trusted_context),
 ):
-    """Update an active employee through the audited capacity-safe RPC."""
-    _require_admin(ctx)
+    """Update workforce settings under Admin or managed-team authority."""
+    if ctx.role not in {"admin", "team_manager"}:
+        raise HTTPException(status_code=403, detail="Workforce management authority is required.")
     repository = _membership_repository()
     try:
         from backend.organization_membership import list_organization_memberships
 
-        settings = repository.set_workforce_settings(
-            context=ctx,
-            user_id=user_id,
-            availability=payload.availability,
-            capacity=payload.capacity,
-        )
-        members = list_organization_memberships(repository, ctx.organization_id)
-        member = next((row for row in members if row["user_id"] == user_id and row["role"] == "employee" and row["status"] == "active"), None)
-        if member is None:
-            raise HTTPException(status_code=403, detail="Employee access is not authorized.")
+        if ctx.role == "team_manager":
+            if not _workforce_skills_enabled():
+                raise HTTPException(status_code=503, detail="Managed-team workforce updates are unavailable until the reviewed skill-profile migration is activated.")
+            settings = repository.set_workforce_profile(
+                context=ctx, user_id=user_id, availability=payload.availability,
+                capacity=payload.capacity, skills=payload.skills,
+            )
+            directory = repository.workforce_directory(ctx)
+            member = next((row for row in directory if row["user_id"] == user_id), None)
+            if member is None:
+                raise HTTPException(status_code=403, detail="Employee is outside the manager's team scope.")
+        elif payload.skills is not None:
+            if not _workforce_skills_enabled():
+                raise HTTPException(status_code=503, detail="Employee skill profiles are unavailable until their reviewed database migration is activated.")
+            settings = repository.set_workforce_profile(
+                context=ctx,
+                user_id=user_id,
+                availability=payload.availability,
+                capacity=payload.capacity,
+                skills=payload.skills,
+            )
+        else:
+            settings = repository.set_workforce_settings(
+                context=ctx,
+                user_id=user_id,
+                availability=payload.availability,
+                capacity=payload.capacity,
+            )
+        if ctx.role == "admin":
+            members = list_organization_memberships(repository, ctx.organization_id)
+            member = next((row for row in members if row["user_id"] == user_id and row["role"] == "employee" and row["status"] == "active"), None)
+            if member is None:
+                raise HTTPException(status_code=403, detail="Employee access is not authorized.")
     except HTTPException:
         raise
     except Exception as exc:
@@ -490,4 +575,6 @@ def update_workforce(
         "availability": settings["availability"],
         "capacity": settings["capacity"],
         "current_workload": settings["current_workload"],
+        "skills": list(settings["skills"]) if isinstance(settings.get("skills"), list) else None,
+        "skills_enabled": _workforce_skills_enabled(),
     }

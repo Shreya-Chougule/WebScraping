@@ -297,3 +297,39 @@ def test_synthetic_tenant_notification_store_scopes_recipients_reads_and_dedupes
     assert store.mark_all_as_read(context=ctx_a) == 0
     # The notification is not deleted or resolved — only flagged read
     # (In-memory fallback store still holds it)
+
+
+def test_escalation_target_resolution_requires_active_same_org_capability_and_team_scope():
+    org = "org-escalation-targets"
+    rows = [
+        {"organization_id": org, "user_id": "admin-authorized", "status": "active", "role": "admin",
+         "team_ids": ["team-b"], "capabilities": ["escalation_recipient"]},
+        {"organization_id": org, "user_id": "employee-authorized", "status": "active", "role": "employee",
+         "team_ids": ["team-a"], "capabilities": ["escalation_recipient"]},
+        {"organization_id": org, "user_id": "manager-a", "status": "active", "role": "team_manager",
+         "team_ids": ["team-a"], "capabilities": ["escalation_recipient"]},
+        {"organization_id": org, "user_id": "manager-b", "status": "active", "role": "team_manager",
+         "team_ids": ["team-b"], "capabilities": ["escalation_recipient"]},
+        {"organization_id": org, "user_id": "admin-no-capability", "status": "active", "role": "admin",
+         "team_ids": ["team-a"], "capabilities": []},
+        {"organization_id": "another-org", "user_id": "cross-org-admin", "status": "active", "role": "admin",
+         "team_ids": ["team-a"], "capabilities": ["escalation_recipient"]},
+    ]
+
+    class Directory:
+        def list_recipients(self, organization_id):
+            return [row for row in rows if row["organization_id"] == organization_id]
+
+        def get_recipient(self, organization_id, user_id):
+            return next((row for row in rows if row["organization_id"] == organization_id
+                         and row["user_id"] == user_id), None)
+
+    ctx = TrustedBusinessContext(user_id="employee", organization_id=org, membership_id="member",
+        role="employee", team_ids=frozenset({"team-a"}))
+    targets = NotificationRecipientResolver(Directory()).authorized_escalation_targets(context=ctx)
+    assert [target.user_id for target in targets] == ["admin-authorized", "manager-a", "manager-b", "employee-authorized"]
+    manager_ctx = TrustedBusinessContext(user_id="manager-a", organization_id=org,
+        membership_id="manager-membership", role="team_manager", team_ids=frozenset({"team-a"}))
+    manager_targets = NotificationRecipientResolver(Directory()).authorized_escalation_targets(
+        context=manager_ctx, recipient_role="team_manager")
+    assert [target.user_id for target in manager_targets] == ["manager-a"]

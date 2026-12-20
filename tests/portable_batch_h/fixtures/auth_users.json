@@ -1,0 +1,16 @@
+[
+  {"fixture_id":"20000000-0000-0000-0000-000000000021","email":"admin-a@example.test","full_name":"Synthetic Admin A"},
+  {"fixture_id":"20000000-0000-0000-0000-000000000022","email":"employee-a@example.test","full_name":"Synthetic Employee A"},
+  {"fixture_id":"20000000-0000-0000-0000-000000000023","email":"reviewer-a@example.test","full_name":"Synthetic Reviewer A"},
+  {"fixture_id":"20000000-0000-0000-0000-000000000024","email":"employee-b@example.test","full_name":"Synthetic Employee B"},
+  {"fixture_id":"20000000-0000-0000-0000-000000000025","email":"employee-a2@example.test","full_name":"Synthetic Employee A2"},
+  {"fixture_id":"20000000-0000-0000-0000-000000000026","email":"manager-a@example.test","full_name":"Synthetic Manager A"},
+  {"fixture_id":"20000000-0000-0000-0000-000000000027","email":"manager-no-cap@example.test","full_name":"Synthetic Manager B"},
+  {"fixture_id":"b2000000-0000-4000-8000-000000000001","email":"agent-admin-a@example.test","full_name":"Synthetic Agent Admin A"},
+  {"fixture_id":"b2000000-0000-4000-8000-000000000002","email":"agent-manager@example.test","full_name":"Synthetic Agent Manager"},
+  {"fixture_id":"b2000000-0000-4000-8000-000000000003","email":"agent-employee@example.test","full_name":"Synthetic Agent Employee"},
+  {"fixture_id":"b2000000-0000-4000-8000-000000000004","email":"agent-viewer@example.test","full_name":"Synthetic Agent Viewer"},
+  {"fixture_id":"b2000000-0000-4000-8000-000000000005","email":"agent-admin-b@example.test","full_name":"Synthetic Agent Admin B"},
+  {"fixture_id":"b2000000-0000-4000-8000-000000000006","email":"agent-other-org-admin@example.test","full_name":"Synthetic Other Organization Admin"},
+  {"fixture_id":"c2000000-0000-4000-8000-000000000001","email":"worker-admin@example.test","full_name":"Synthetic Worker Admin"}
+]

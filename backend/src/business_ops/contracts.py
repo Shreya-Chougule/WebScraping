@@ -366,9 +366,10 @@ class PlatformCapabilityProvider(Protocol):
 
 @runtime_checkable
 class OutboundDeliveryAdapter(Protocol):
-    """Dry-run outbound adapter. Production dispatch is not enabled in Phase 2."""
+    """Outbound adapter; external implementations must support idempotency."""
 
     channel: CommunicationChannel
+    supports_idempotency: bool
 
     def send(
         self,

@@ -10,6 +10,8 @@ configured; without one, responses are "unavailable" rather than fabricated.
 
 from __future__ import annotations
 
+import os
+import logging
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -23,11 +25,20 @@ from .models import (
     ChatRequest,
     ChatResponse,
     ConversationDetailResponse,
+    ConversationDeleteResponse,
     ConversationListResponse,
+    ConversationRenameRequest,
 )
 from .provider import get_provider, LocalTestProvider
 from .repository import ContextBoundSupabaseChatRepository, InMemoryChatRepository
-from .service import ChatAuthorizationError, ChatNotFoundError, ChatService
+from .service import (
+    ChatAuthorizationError,
+    ChatIdempotencyConflictError,
+    ChatNotFoundError,
+    ChatService,
+)
+from ..agent.registry import build_agent_action_registry
+from ..agent.runtime import AgentRuntime
 from .knowledge_adapter import KnowledgeBaseChatRetriever
 from .application_retriever import SupabaseOpportunityAssistantRetriever
 from ..business_ops.notification_recipients import (
@@ -37,6 +48,7 @@ from ..business_ops.notification_recipients import (
 
 
 router = APIRouter(prefix="/chat", tags=["chat"])
+logger = logging.getLogger(__name__)
 
 
 def _require_chat_member(current_user: CurrentUser) -> tuple[str, str, str]:
@@ -124,12 +136,20 @@ def get_chat_service(
             from ..business_ops.persistent_notifications import ContextBoundSupabaseNotifications
             from ..business_ops.supabase_factory import create_persistent_supabase_client
             from ..platforms.opportunity_repository import TrustedSupabaseOpportunityRepository
+            from ..platforms.registry import build_default_platform_registry
+            from ..platforms.repository import PlatformRepository
+            from ..agent.domain_actions import AgentDomainActions
+            from ..agent.automation import AutomationRepository
+            from ..agent.automation_actions import AgentAutomationActions
+            from ..agent.planning import GeminiActionPlanningBoundary, GeminiFunctionCallingPlannerTransport
             from ..knowledge.repository import KnowledgeRepository
             from ..knowledge.service import KnowledgeBaseService
             from ..knowledge.storage_service import KnowledgeStorageService
             context = TrustedBusinessContext.from_current_user(current_user)
             client = create_persistent_supabase_client()
             runtime = get_business_operations_runtime(context)
+            automation_repository = AutomationRepository(client)
+            opportunity_repository = TrustedSupabaseOpportunityRepository(client, context)
             knowledge_service = KnowledgeBaseService(
                 KnowledgeRepository(client), KnowledgeStorageService(client)
             )
@@ -138,10 +158,87 @@ def get_chat_service(
             retriever = KnowledgeBaseChatRetriever(knowledge_service, context)
             application_retriever = SupabaseOpportunityAssistantRetriever(
                 context=context,
-                repository=TrustedSupabaseOpportunityRepository(client, context),
+                repository=opportunity_repository,
                 assignment_service=runtime.service("assignment"),
                 runtime=runtime,
+                notification_repository=notification_adapter,
+                timezone_provider=lambda: automation_repository.get_settings(context.organization_id),
             )
+            platform_outcome_repository = (
+                PlatformRepository(client)
+                if os.getenv("PLATFORM_OUTCOME_LEDGER_ENABLED", "false").strip().lower() == "true"
+                else None
+            )
+            domain_actions = AgentDomainActions(
+                context=context,
+                opportunity_repository=opportunity_repository,
+                assignment_service=runtime.service("assignment"),
+                communication_service=runtime.service("communication"),
+                follow_up_service=runtime.service("follow_up"),
+                template_service=runtime.service("template"),
+                deal_service=runtime.service("deal"),
+                proposal_service=runtime.service("proposal"),
+                knowledge_retriever=retriever,
+                notification_repository=notification_adapter,
+                platform_registry=build_default_platform_registry(),
+                platform_outcome_repository=platform_outcome_repository,
+            )
+            automation_actions = AgentAutomationActions(automation_repository, context)
+            action_registry = build_agent_action_registry(
+                application_retriever, domain_actions=domain_actions, automation_actions=automation_actions,
+            )
+            gemini_provider = get_provider()
+            gemini_planning = GeminiActionPlanningBoundary(
+                GeminiFunctionCallingPlannerTransport(gemini_provider),
+                enabled=os.getenv("GEMINI_ACTION_PLANNING_ENABLED", "true").strip().lower() == "true",
+                allow_external_data=bool(getattr(gemini_provider, "allow_external_data", False)),
+                allowed_data_classes=frozenset(
+                    getattr(gemini_provider, "allowed_external_data_classes", frozenset())
+                ),
+            )
+            communication_service = runtime.service("communication")
+            agent_runtime = AgentRuntime(
+                action_registry,
+                feature_gates={
+                    **{
+                        name: os.getenv(name, "false").strip().lower() == "true"
+                        for name in (
+                        "QUALIFICATION_ATOMIC_RPC_ENABLED",
+                        "TRUELANCER_AUTOMATED_DISCOVERY_ENABLED",
+                        "SCHEDULER_ENABLED",
+                        "AGENT_AUTOMATION_WORKER_ENABLED",
+                        "AGENT_ACTION_PERSISTENCE_ENABLED",
+                        "AGENT_WORKFLOW_PERSISTENCE_ENABLED",
+                        "PLATFORM_OUTCOME_LEDGER_ENABLED",
+                        "BUSINESS_REMINDER_RESOLUTION_ENABLED",
+                        "BUSINESS_FOLLOW_UP_EDIT_ENABLED",
+                        )
+                    },
+                    "EXTERNAL_EMAIL_DISPATCH_ENABLED": bool(
+                        getattr(communication_service, "external_dispatch_enabled", False)
+                    ),
+                },
+                # The planner receives only the confirmed current prompt and
+                # code-owned action metadata. Backend policy remains authoritative.
+                planning_provider=gemini_planning if gemini_planning.is_available else None,
+            )
+            if os.getenv("AGENT_ACTION_PERSISTENCE_ENABLED", "false").strip().lower() == "true":
+                from ..agent.persistence import AgentExecutionCoordinator, AgentExecutionRepository
+                repository = AgentExecutionRepository(client)
+                agent_runtime.execution_coordinator = AgentExecutionCoordinator(
+                    repository, action_registry, agent_runtime.policy, agent_runtime.executor
+                )
+                if os.getenv("AGENT_WORKFLOW_PERSISTENCE_ENABLED", "false").strip().lower() == "true":
+                    from ..agent.workflows import AgentWorkflowCoordinator, WorkflowPlanner
+                    agent_runtime.workflow_planner = WorkflowPlanner(action_registry)
+                    completion_event_publisher = None
+                    if os.getenv("AGENT_AUTOMATION_EVENT_LEDGER_ENABLED", "false").strip().lower() == "true":
+                        from ..agent.automation import AutomationRepository
+                        completion_event_publisher = AutomationRepository(client).publish_workflow_completed
+                    agent_runtime.workflow_coordinator = AgentWorkflowCoordinator(
+                        repository, agent_runtime.execution_coordinator, agent_runtime.workflow_planner,
+                        completion_event_publisher=completion_event_publisher,
+                    )
         except Exception as exc:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -150,9 +247,10 @@ def get_chat_service(
         return ChatService(
             repository=ContextBoundSupabaseChatRepository(client, context),
             knowledge_retriever=retriever,
-            provider=get_provider(),
+            provider=gemini_provider,
             context=context,
             application_data_retriever=application_retriever,
+            agent_runtime=agent_runtime,
             recipient_resolver=resolver,
             notification_dispatcher=notification_adapter,
             local_only_retrieval=True,
@@ -226,15 +324,50 @@ def send_chat_message(
             conversation_id=payload.conversation_id,
             role=role,
             external_processing_consent=payload.external_processing_consent,
+            idempotency_key=payload.idempotency_key,
         )
     except ChatNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except ChatAuthorizationError as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except ChatIdempotencyConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     except Exception as exc:
+        cause = exc.__cause__ or exc.__context__
+        # Log only exception class names. Provider URLs, database payloads,
+        # prompts, tokens, and record contents must not enter routine logs.
+        logger.error(
+            "assistant_chat_request_failed error_type=%s cause_type=%s",
+            type(exc).__name__,
+            type(cause).__name__ if cause is not None else "none",
+        )
+        cause_chain = []
+        pending = [exc]
+        seen = set()
+        while pending and len(cause_chain) < 8:
+            item = pending.pop(0)
+            if id(item) in seen:
+                continue
+            seen.add(id(item))
+            cause_chain.append(item)
+            for linked in (item.__cause__, item.__context__):
+                if linked is not None and id(linked) not in seen:
+                    pending.append(linked)
+        timed_out = any(
+            type(item).__name__.casefold() in {
+                "timeouterror", "readtimeout", "connecttimeout", "timeoutexception",
+            }
+            for item in cause_chain
+        )
         raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Chat service is unavailable.",
+            status_code=(status.HTTP_504_GATEWAY_TIMEOUT if timed_out else status.HTTP_503_SERVICE_UNAVAILABLE),
+            detail=(
+                "The assistant took too long to reach an authorized data service. "
+                "Your message may have been saved; retrying the same prompt is safe."
+                if timed_out else
+                "Authorized assistant data services are temporarily unavailable. "
+                "Your message may have been saved; retrying the same prompt is safe."
+            ),
         ) from exc
 
 
@@ -293,3 +426,57 @@ def get_conversation(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Chat service is unavailable.",
         ) from exc
+
+
+@router.patch("/conversations/{conversation_id}")
+def rename_conversation(
+    conversation_id: str,
+    payload: ConversationRenameRequest,
+    current_user: CurrentUser = Depends(require_authenticated),
+    service: ChatService = Depends(get_chat_service),
+):
+    """Rename only a conversation owned by the authenticated member."""
+    organization_id, user_id, role = _require_chat_member(current_user)
+    if role == "viewer":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="This role cannot change conversation history.")
+    try:
+        conversation = service.rename_conversation(
+            conversation_id=conversation_id,
+            title=payload.title,
+            organization_id=organization_id,
+            user_id=user_id,
+            role=role,
+        )
+        return {"conversation": conversation}
+    except ChatNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Conversation was not found.") from exc
+    except ChatAuthorizationError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Conversation could not be renamed.") from exc
+
+
+@router.delete("/conversations/{conversation_id}", response_model=ConversationDeleteResponse)
+def delete_conversation(
+    conversation_id: str,
+    current_user: CurrentUser = Depends(require_authenticated),
+    service: ChatService = Depends(get_chat_service),
+) -> ConversationDeleteResponse:
+    """Permanently delete the caller's chat and source-reference rows only."""
+    organization_id, user_id, role = _require_chat_member(current_user)
+    if role == "viewer":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="This role cannot change conversation history.")
+    try:
+        service.delete_conversation(
+            conversation_id=conversation_id,
+            organization_id=organization_id,
+            user_id=user_id,
+            role=role,
+        )
+        return ConversationDeleteResponse(deleted=True, conversation_id=conversation_id)
+    except ChatNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Conversation was not found.") from exc
+    except ChatAuthorizationError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Conversation could not be deleted.") from exc

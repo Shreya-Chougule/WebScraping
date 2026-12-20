@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import useBusinessDataRefresh from '../hooks/useBusinessDataRefresh';
 import { EmptyState, LoadingState, StatusBanner } from '../components/FeedbackStates';
 import KeyboardScrollableTable from '../components/KeyboardScrollableTable';
 import { expectArrayResponse } from '../services/responseValidation';
@@ -81,13 +82,13 @@ function DemoTeamPage({ api, isAdmin, formatTimestamp, demoMode = false }) {
       <div className="panel-header"><h2 className="panel-title">Team Membership</h2><span className="badge badge-info">Local demo</span></div>
       <StatusBanner type="error" message={error} />
       {loading ? <LoadingState message="Loading verified synthetic membership..." /> : membership ? <>
-        <p>Organization: <code>{membership.organization_id}</code></p>
+        <p>Organization access: <strong>Verified for this signed-in account</strong></p>
         <p>Role: <strong>{membership.role}</strong></p>
-        <p>Managed teams: {membership.managed_team_ids.join(', ') || 'None'}</p>
-        <p>Member teams: {membership.member_team_ids.join(', ') || 'None'}</p>
-        <p>Organization teams: {membership.organization_team_ids.join(', ') || 'None'}</p>
+        <p>Managed teams: {membership.managed_team_ids?.length || 'None'}</p>
+        <p>Member teams: {membership.member_team_ids?.length || 'None'}</p>
+        <p>Organization teams: {membership.organization_team_ids?.length || 'None'}</p>
         {membership.accessible_teams.map((team) => <div key={team.team_id} className="business-record">
-          <strong>{team.team_id}</strong><span>{team.scope}</span>
+          <strong>Authorized team scope</strong><span>{team.scope.replaceAll('_', ' ')}</span>
           <button type="button" className="secondary-btn" onClick={async () => {
             try { const result = await api.get(`/teams/access-check/${encodeURIComponent(team.team_id)}`); setTeamAccess(`Access allowed (${result.scope}).`); }
             catch (err) { setTeamAccess(err.message || 'Access denied.'); }
@@ -407,6 +408,7 @@ function PersistentTeamWorkspace({ api, currentUser, formatTimestamp }) {
   const [teams, setTeams] = useState([]);
   const [teamAssignments, setTeamAssignments] = useState([]);
   const [teamWritesEnabled, setTeamWritesEnabled] = useState(false);
+  const [teamManagerInvitationsEnabled, setTeamManagerInvitationsEnabled] = useState(false);
   const [teamSelections, setTeamSelections] = useState({});
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState('');
@@ -414,9 +416,12 @@ function PersistentTeamWorkspace({ api, currentUser, formatTimestamp }) {
   const [notice, setNotice] = useState('');
   const [inviteEmail, setInviteEmail] = useState('');
   const [inviteRole, setInviteRole] = useState('employee');
+  const [inviteTeamId, setInviteTeamId] = useState('');
   const [inviteLink, setInviteLink] = useState('');
   const [teamName, setTeamName] = useState('');
   const admin = currentUser?.role === 'admin';
+  const teamManager = currentUser?.role === 'team_manager';
+  const canManageWorkforce = admin || teamManager;
 
   const refresh = useCallback(async () => {
     setLoading(true); setError('');
@@ -431,6 +436,7 @@ function PersistentTeamWorkspace({ api, currentUser, formatTimestamp }) {
       let nextTeams = [];
       let nextTeamAssignments = [];
       let nextTeamWritesEnabled = false;
+      let nextTeamManagerInvitationsEnabled = false;
       if (admin) {
         const [membershipRows, invitationRows, workforceRows, teamDirectory] = await Promise.all([
           api.get('/teams/memberships'),
@@ -448,6 +454,11 @@ function PersistentTeamWorkspace({ api, currentUser, formatTimestamp }) {
         nextTeams = teamDirectory.teams;
         nextTeamAssignments = teamDirectory.memberships;
         nextTeamWritesEnabled = teamDirectory.writes_enabled === true;
+        nextTeamManagerInvitationsEnabled = teamDirectory.team_manager_invitations_enabled === true;
+      } else if (teamManager) {
+        const workforceRows = await api.get('/teams/workforce');
+        if (!Array.isArray(workforceRows)) throw new Error('Managed-team workforce response was invalid.');
+        nextWorkforce = workforceRows;
       }
       setMembership(memberResult);
       setMembers(nextMembers);
@@ -456,21 +467,27 @@ function PersistentTeamWorkspace({ api, currentUser, formatTimestamp }) {
       setTeams(nextTeams);
       setTeamAssignments(nextTeamAssignments);
       setTeamWritesEnabled(nextTeamWritesEnabled);
+      setTeamManagerInvitationsEnabled(nextTeamManagerInvitationsEnabled);
     } catch (requestError) {
       setError(requestError?.message || 'Organization membership is unavailable.');
     } finally { setLoading(false); }
-  }, [api, admin, currentUser?.role]);
+  }, [api, admin, teamManager, currentUser?.role]);
 
   useEffect(() => { refresh(); }, [refresh]);
+  useBusinessDataRefresh(refresh, ['team', 'assignments', 'dashboard']);
 
   const createInvitation = async (event) => {
     event.preventDefault();
     setBusyId('new-invitation'); setError(''); setNotice(''); setInviteLink('');
     try {
-      const result = await api.post('/teams/invitations', { email: inviteEmail.trim(), role: inviteRole });
+      const result = await api.post('/teams/invitations', {
+        email: inviteEmail.trim(), role: inviteRole,
+        ...(inviteRole === 'team_manager' ? { team_id: inviteTeamId } : {}),
+      });
       if (!result?.invitation_token || !result?.id) throw new Error('The server did not return a usable invitation link.');
       setInviteLink(`${window.location.origin}/#invite=${encodeURIComponent(result.invitation_token)}`);
       setInviteEmail('');
+      setInviteTeamId('');
       setNotice('Invitation created. Copy the link now; it is shown only once and no email was sent.');
       await refresh();
     } catch (requestError) {
@@ -500,11 +517,15 @@ function PersistentTeamWorkspace({ api, currentUser, formatTimestamp }) {
     } finally { setBusyId(''); }
   };
 
-  const updateWorkforce = async (employee, availability, capacity) => {
+  const updateWorkforce = async (employee, availability, capacity, skills) => {
     setBusyId(employee.user_id); setError(''); setNotice('');
     try {
-      await api.put(`/teams/workforce/${encodeURIComponent(employee.user_id)}`, { availability, capacity });
-      setNotice('Availability and capacity updated.');
+      await api.put(`/teams/workforce/${encodeURIComponent(employee.user_id)}`, {
+        availability, capacity, ...(skills === undefined ? {} : { skills }),
+      });
+      setNotice(skills === undefined
+        ? 'Availability and capacity updated.'
+        : 'Availability, capacity and verified skills updated.');
       await refresh();
     } catch (requestError) {
       setError(requestError?.message || 'Availability and capacity could not be updated.');
@@ -538,8 +559,8 @@ function PersistentTeamWorkspace({ api, currentUser, formatTimestamp }) {
       <StatusBanner type="error" message={error} />
       <StatusBanner type="success" message={notice} />
       {loading ? <LoadingState message="Loading organization membership..." /> : currentUser?.role === 'viewer' ? <p role="status">Viewer accounts have read-only organization access and no team management scope.</p> : membership ? <>
-        <dl><dt>Organization</dt><dd>{membership.organization_id}</dd><dt>Role</dt><dd>{membership.role}</dd><dt>Managed teams</dt><dd>{membership.managed_team_ids?.length || 0}</dd><dt>Member teams</dt><dd>{membership.member_team_ids?.length || 0}</dd></dl>
-        <h3>Accessible teams</h3>{membership.accessible_teams?.length ? <ul>{membership.accessible_teams.map((team) => <li key={`${team.team_id}-${team.scope}`}>{team.team_id} · {team.scope}</li>)}</ul> : <p className="muted-text">No team relationship is assigned to this membership.</p>}
+        <dl><dt>Organization access</dt><dd>Verified</dd><dt>Role</dt><dd>{membership.role.replace('_', ' ')}</dd><dt>Managed teams</dt><dd>{membership.managed_team_ids?.length || 0}</dd><dt>Member teams</dt><dd>{membership.member_team_ids?.length || 0}</dd></dl>
+        <h3>Accessible teams</h3>{membership.accessible_teams?.length ? <ul>{membership.accessible_teams.map((team) => <li key={`${team.team_id}-${team.scope}`}>{teams.find((item) => item.id === team.team_id)?.name || 'Authorized team'} · {team.scope.replaceAll('_', ' ')}</li>)}</ul> : <p className="muted-text">No team relationship is assigned to this membership.</p>}
       </> : null}
     </section>
     {admin && <>
@@ -571,7 +592,7 @@ function PersistentTeamWorkspace({ api, currentUser, formatTimestamp }) {
                 <td>{!teamWritesEnabled ? <span className="muted-text">Assignment changes are paused.</span> : team.status !== 'active' ? <span className="muted-text">Inactive teams cannot receive assignments.</span> : available.length ? <div className="team-row-actions">
                   <label className="sr-only" htmlFor={`team-member-${team.id}`}>Member for {team.name}</label>
                   <select id={`team-member-${team.id}`} value={teamSelections[team.id] || ''} onChange={(event) => setTeamSelections((current) => ({ ...current, [team.id]: event.target.value }))}>
-                    <option value="">Select a member</option>{available.map((person) => <option key={person.user_id} value={person.user_id}>{person.full_name || person.email || person.user_id} ({person.role.replace('_', ' ')})</option>)}
+                    <option value="">Select a member</option>{available.map((person) => <option key={person.user_id} value={person.user_id}>{person.full_name || person.email || 'Organization member'} ({person.role.replace('_', ' ')})</option>)}
                   </select>
                   <button type="button" className="secondary-btn" disabled={!teamSelections[team.id] || Boolean(busyId)} onClick={() => setTeamMemberStatus(team.id, teamSelections[team.id], 'active')}>{busyId === `${team.id}:${teamSelections[team.id]}` ? 'Saving...' : 'Assign'}</button>
                 </div> : <span className="muted-text">No unassigned active Employees or Team Managers.</span>}</td>
@@ -582,12 +603,13 @@ function PersistentTeamWorkspace({ api, currentUser, formatTimestamp }) {
       </section>
       <section className="panel" aria-label="Invite a team member">
         <h3 className="panel-title">Invite a member</h3>
-        <p className="muted-text">Creates a seven-day invitation. Share the link privately. The invited person must use a confirmed Supabase account with the matching email. ScrapeScout does not send email. A Team Manager needs an Admin team assignment after accepting the invitation.</p>
+        <p className="muted-text">Creates a seven-day invitation. Share the link privately. The invited person must use a confirmed Supabase account with the matching email. ScrapeScout does not send email. Team Manager invitations are bound to one active team during acceptance.</p>
         <form className="team-create-form" onSubmit={createInvitation}>
           <div className="team-form-grid">
             <div className="form-group"><label htmlFor="team-invite-email">Email address</label><input id="team-invite-email" type="email" autoComplete="email" required maxLength={254} value={inviteEmail} onChange={(event) => setInviteEmail(event.target.value)} /></div>
-            <div className="form-group"><label htmlFor="team-invite-role">Organization role</label><select id="team-invite-role" value={inviteRole} onChange={(event) => setInviteRole(event.target.value)}><option value="employee">Employee</option><option value="viewer">Viewer</option></select></div>
+            <div className="form-group"><label htmlFor="team-invite-role">Organization role</label><select id="team-invite-role" value={inviteRole} onChange={(event) => { const nextRole = event.target.value; setInviteRole(nextRole); if (nextRole === 'team_manager' && !inviteTeamId) setInviteTeamId(teams.find((team) => team.status === 'active')?.id || ''); }}><option value="employee">Employee</option>{teamManagerInvitationsEnabled && <option value="team_manager">Team Manager</option>}<option value="viewer">Viewer</option></select></div>
           </div>
+          {inviteRole === 'team_manager' && <div className="form-group"><label htmlFor="team-invite-team">Managed team</label><select id="team-invite-team" required value={inviteTeamId} onChange={(event) => setInviteTeamId(event.target.value)}><option value="">Choose an active team</option>{teams.filter((team) => team.status === 'active').map((team) => <option key={team.id} value={team.id}>{team.name}</option>)}</select></div>}
           <button type="submit" className="primary-btn" disabled={Boolean(busyId)}>{busyId === 'new-invitation' ? 'Creating invitation...' : 'Create invitation'}</button>
         </form>
         {inviteLink && <div className="form-group"><label htmlFor="team-invite-link">One-time invitation link</label><textarea id="team-invite-link" readOnly rows={3} value={inviteLink} onFocus={(event) => event.target.select()} /><button type="button" className="secondary-btn" onClick={async () => { try { await navigator.clipboard.writeText(inviteLink); setNotice('Invitation link copied.'); } catch { setNotice('Select and copy the invitation link above.'); } }}>Copy invitation link</button></div>}
@@ -596,15 +618,18 @@ function PersistentTeamWorkspace({ api, currentUser, formatTimestamp }) {
         <h3 className="panel-title">Organization members</h3>
         {loading ? <LoadingState message="Loading organization members..." /> : members.length === 0 ? <EmptyState message="No membership records were returned." /> : <div className="table-scroll"><table className="data-table"><thead><tr><th>Name</th><th>Email</th><th>Role</th><th>Status</th><th>Membership actions</th></tr></thead><tbody>{members.map((member) => <tr key={member.membership_id}><td>{member.full_name || 'Not specified'}</td><td>{member.email || 'Auth profile unavailable'}</td><td>{member.role.replace('_', ' ')}</td><td>{member.status}</td><td>{member.role === 'admin' ? <span className="muted-text">Admin changes require owner bootstrap.</span> : <MembershipControls member={member} busy={busyId === member.membership_id} onSave={updateMembership} />}</td></tr>)}</tbody></table></div>}
       </section>
-      <section className="panel" aria-label="Employee availability and workload">
-        <h3 className="panel-title">Employee availability and capacity</h3>
-        {workforce.length === 0 ? <p className="muted-text">No active employees are available to configure.</p> : <div className="table-scroll"><table className="data-table"><thead><tr><th>Employee</th><th>Availability</th><th>Current workload</th><th>Capacity</th><th>Action</th></tr></thead><tbody>{workforce.map((employee) => <tr key={employee.user_id}><td>{employee.full_name || employee.email || 'Organization employee'}</td><td>{employee.availability}</td><td>{employee.current_workload}</td><td>{employee.capacity}</td><td><WorkforceControls employee={employee} busy={busyId === employee.user_id} onSave={updateWorkforce} /></td></tr>)}</tbody></table></div>}
-      </section>
       <section className="panel" aria-label="Organization invitations">
         <h3 className="panel-title">Invitations</h3>
         {invitations.length === 0 ? <p className="muted-text">No invitations are available.</p> : <div className="table-scroll"><table className="data-table"><thead><tr><th>Email</th><th>Role</th><th>Status</th><th>Expires</th><th>Action</th></tr></thead><tbody>{invitations.map((invitation) => <tr key={invitation.id}><td>{invitation.email}</td><td>{invitation.role.replace('_', ' ')}</td><td>{invitation.status}</td><td>{formatTimestamp?.(invitation.expires_at)}</td><td>{invitation.status === 'pending' && <button type="button" className="secondary-btn" disabled={Boolean(busyId)} onClick={() => revokeInvitation(invitation)}>{busyId === invitation.id ? 'Revoking...' : 'Revoke'}</button>}</td></tr>)}</tbody></table></div>}
       </section>
     </>}
+    {canManageWorkforce && <section className="panel" aria-label="Employee availability and workload">
+      <h3 className="panel-title">{teamManager ? 'Managed-team employee capacity' : 'Employee availability and capacity'}</h3>
+      {teamManager && <p className="muted-text">Only active employees in your managed teams are returned. The server enforces this scope.</p>}
+      {workforce.length === 0 ? <p className="muted-text">No active employees are available to configure in this scope.</p> : <div className="table-scroll"><table className="data-table"><thead><tr><th>Employee</th><th>Availability</th><th>Workload</th><th>Verified skills</th><th>Action</th></tr></thead><tbody>{workforce.map((employee) => <tr key={employee.user_id}><td>{employee.full_name || employee.email || 'Organization employee'}</td><td><span className={`badge ${employee.availability === 'available' ? 'badge-success' : 'badge-neutral'}`}>{employee.availability.replaceAll('_', ' ')}</span></td><td><WorkloadIndicator employee={employee} /></td><td>{employee.skills_enabled
+        ? <WorkforceSkillEditor employee={employee} busy={busyId === employee.user_id} onSave={updateWorkforce} />
+        : <span className="muted-text">Unavailable until the reviewed skill-profile migration is activated.</span>}</td><td><WorkforceControls employee={employee} busy={busyId === employee.user_id} onSave={updateWorkforce} /></td></tr>)}</tbody></table></div>}
+    </section>}
   </div>;
 }
 
@@ -634,6 +659,45 @@ function WorkforceControls({ employee, busy, onSave }) {
     <label className="sr-only" htmlFor={`capacity-${employee.user_id}`}>Capacity for {employee.email || employee.user_id}</label>
     <input id={`capacity-${employee.user_id}`} type="number" min="0" step="1" value={capacity} onChange={(event) => setCapacity(event.target.value)} />
     <button type="button" className="secondary-btn" disabled={busy || !changed || !Number.isInteger(parsedCapacity) || parsedCapacity < employee.current_workload} onClick={() => onSave(employee, availability, parsedCapacity)}>{busy ? 'Saving...' : 'Save'}</button>
+  </div>;
+}
+
+function WorkforceSkillEditor({ employee, busy, onSave }) {
+  const currentSkills = Array.isArray(employee.skills) ? employee.skills : [];
+  const [skillsText, setSkillsText] = useState(currentSkills.join(', '));
+  const [dirty, setDirty] = useState(false);
+  useEffect(() => {
+    setSkillsText(currentSkills.join(', '));
+    setDirty(false);
+  // Employee payload refresh is the source of truth after a successful save.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [employee.skills, employee.user_id]);
+  const onSubmit = (event) => {
+    event.preventDefault();
+    const skills = skillsText.split(',').map((value) => value.trim()).filter(Boolean);
+    onSave(employee, employee.availability, employee.capacity, skills);
+  };
+  return <form className="workforce-skill-editor" onSubmit={onSubmit}>
+    {employee.skills === null ? <span className="muted-text">No verified skill profile</span> : currentSkills.length
+      ? <div className="skill-tag-list" aria-label="Verified employee skills">{currentSkills.map((skill) => <span className="skill-tag" key={skill}>{skill}</span>)}</div>
+      : <span className="muted-text">Profile verified; no skills recorded</span>}
+    <label className="sr-only" htmlFor={`employee-skills-${employee.user_id}`}>Comma-separated verified skills for {employee.email || employee.user_id}</label>
+    <input id={`employee-skills-${employee.user_id}`} value={skillsText} maxLength={1900}
+      placeholder={employee.skills === null ? 'No verified profile recorded' : 'e.g. Python, React'}
+      onChange={(event) => { setSkillsText(event.target.value); setDirty(true); }} />
+    <small className="muted-text">{employee.skills === null ? 'Skills unknown until recorded.' : 'Verified employee evidence.'}</small>
+    <button type="submit" className="secondary-btn" disabled={busy || !dirty}>{busy ? 'Saving...' : 'Save skills'}</button>
+  </form>;
+}
+
+function WorkloadIndicator({ employee }) {
+  const capacity = Math.max(0, Number(employee.capacity) || 0);
+  const workload = Math.max(0, Number(employee.current_workload) || 0);
+  const progressMax = Math.max(capacity, workload, 1);
+  return <div className="workload-indicator">
+    <progress aria-label={`Workload for ${employee.full_name || employee.email || 'employee'}`} max={progressMax} value={Math.min(workload, progressMax)} />
+    <span>{workload} of {capacity} assignments</span>
+    {capacity <= workload ? <span className="badge badge-warning">At capacity</span> : <span className="badge badge-success">Capacity available</span>}
   </div>;
 }
 export default function TeamPage(props) {

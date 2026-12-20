@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
+from decimal import Decimal, InvalidOperation
 import re
 from typing import Any, Mapping
 from urllib.parse import urlsplit
@@ -37,6 +38,8 @@ TARGET_SERVICE_TERMS = {
     "custom_software": (
         "custom software", "software development", "business system",
         "business software", "enterprise software", "internal tool",
+        "banking platform", "banking software", "inventory management system",
+        "library management system", "financial management platform",
         "api development", "api integration", "system integration",
         "workflow automation", "business process automation", "process automation", "automation workflow", "workflow", "workflows",
         "software platform", "python software", "python application", "trading system", "automated trading system",
@@ -226,16 +229,76 @@ def _budget_evidence(project: dict[str, Any]) -> tuple[int | None, str]:
     currency = project.get("currency")
     if raw in (None, "") or not currency:
         return None, "Budget amount or currency is not provided."
-    match = re.search(r"\d[\d,]*(?:\.\d{1,2})?", str(raw))
-    if not match:
+    facts = _budget_facts(project)
+    if facts["status"] in {"unparsed", "currency_unavailable"}:
         return None, "Budget is present but could not be interpreted safely."
-    try:
-        amount = float(match.group(0).replace(",", ""))
-    except ValueError:
-        return None, "Budget is present but could not be interpreted safely."
-    if amount <= 0:
+    amounts = facts.get("amount")
+    values = amounts if isinstance(amounts, list) else [amounts]
+    if facts["status"] == "non_positive" or not values:
         return 0, "The stated budget is not a positive amount."
     return None, f"A stated {str(currency).upper()} budget exists, but amount alone cannot establish commercial potential."
+
+
+def _budget_facts(project: Mapping[str, Any]) -> dict[str, Any]:
+    """Extract explicit listing amounts without assigning a score or currency conversion."""
+    raw = project.get("budget")
+    currency = project.get("currency")
+    if raw in (None, ""):
+        return {"status": "missing", "amount": None, "currency": None}
+    if not isinstance(currency, str) or not re.fullmatch(r"[A-Za-z]{3}", currency.strip()):
+        return {"status": "currency_unavailable", "amount": None, "currency": None}
+
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        try:
+            parsed = Decimal(str(raw))
+        except InvalidOperation:
+            parsed = Decimal("NaN")
+        if not parsed.is_finite():
+            return {"status": "unparsed", "amount": None, "currency": currency.upper()}
+        amounts = [parsed]
+    elif isinstance(raw, str) and len(raw) <= 256:
+        text = str(raw)
+        token_pattern = re.compile(
+            r"(?<![A-Za-z0-9.])(?P<sign>[+-]?)(?P<number>(?:\d{1,3}(?:,\d{2,3})+|\d+)(?:\.\d{1,2})?)"
+            r"\s*(?P<scale>[kKmMbB]?)(?![A-Za-z])"
+        )
+        matches = list(token_pattern.finditer(text))
+        if not matches:
+            return {"status": "unparsed", "amount": None, "currency": currency.upper()}
+        amounts = []
+        for index, match in enumerate(matches[:2]):
+            try:
+                amount = Decimal(match.group("number").replace(",", ""))
+            except InvalidOperation:
+                return {"status": "unparsed", "amount": None, "currency": currency.upper()}
+            scale = match.group("scale").casefold()
+            if not scale and index == 0 and len(matches) > 1:
+                separator = text[match.end():matches[1].start()]
+                next_scale = matches[1].group("scale").casefold()
+                if next_scale and re.fullmatch(r"\s*(?:-|–|—|to)\s*", separator, re.IGNORECASE):
+                    scale = next_scale
+            amount *= {"": Decimal(1), "k": Decimal(1_000), "m": Decimal(1_000_000), "b": Decimal(1_000_000_000)}[scale]
+            if match.group("sign") == "-":
+                amount *= -1
+            if not amount.is_finite():
+                return {"status": "unparsed", "amount": None, "currency": currency.upper()}
+            amounts.append(amount)
+    else:
+        return {"status": "unparsed", "amount": None, "currency": currency.upper()}
+
+    if not amounts:
+        return {"status": "unparsed", "amount": None, "currency": currency.upper()}
+    if any(not value.is_finite() for value in amounts):
+        return {"status": "unparsed", "amount": None, "currency": currency.upper()}
+    normalized = [int(value) if value == value.to_integral_value() else float(value) for value in amounts]
+    if any(value <= 0 for value in amounts):
+        return {"status": "non_positive", "amount": normalized, "currency": currency.upper()}
+    normalized_values = normalized
+    return {
+        "status": "available",
+        "amount": normalized_values[0] if len(normalized_values) == 1 else normalized_values,
+        "currency": currency.upper(),
+    }
 
 
 def summarize_commercial_score(
@@ -510,6 +573,18 @@ def evaluate_opportunity(
         technologies = [part.strip() for part in technologies.split(",") if part.strip()]
     recognized_tech = [str(item).strip() for item in technologies if str(item).strip()]
     missing_evidence = [name for name in CRITERIA if criteria[name].score is None]
+
+    weights = validated["commercial_scoring_weights"]
+    known_weight = sum(
+        weights[name] for name in CRITERIA
+        if criteria[name].score is not None
+    )
+    lower = round(sum(
+        weights[name] * criteria[name].score / 100
+        for name in CRITERIA
+        if criteria[name].score is not None
+    ), 2)
+    upper = round(lower + 100 - known_weight, 2)
     score = None
     priority = None
     qualification_status = "pending"
@@ -520,6 +595,26 @@ def evaluate_opportunity(
         score, priority, qualification_status = summary["score"], summary["priority"], summary["status"]
     else:
         reasons.append("Commercial qualification remains pending because verified criterion evidence is incomplete.")
+
+    preliminary_priority_bands: list[str] = []
+    if eligibility == "eligible" and qualification_status == "pending":
+        bands = validated["mandatory_eligibility_rules"]["priority_bands"]
+        # This is an evidence-bounded range, not a predicted final score. A
+        # band is listed only when some score permitted by the unknown
+        # criteria could fall inside that band.
+        if upper >= bands["high"]:
+            preliminary_priority_bands.append("high")
+        if upper >= bands["medium"] and lower < bands["high"]:
+            preliminary_priority_bands.append("medium")
+        if upper >= bands["low"] and lower < bands["medium"]:
+            preliminary_priority_bands.append("low")
+        if lower < bands["low"]:
+            preliminary_priority_bands.append("poor")
+
+    available_client_fields = [
+        field for field in ("client_name", "client_rating", "client_completed_projects", "client_payment_verified")
+        if project.get(field) not in (None, "", [], {})
+    ]
     return {
         "eligibility": {
             "status": eligibility,
@@ -538,6 +633,7 @@ def evaluate_opportunity(
             "status": qualification_status, "score": score, "priority": priority,
             "config_version": validated.get("version"),
             "missing_evidence": missing_evidence,
+            "preliminary_priority_bands": preliminary_priority_bands,
             "recommendation": (
             "do_not_qualify" if eligibility == "ineligible" or qualification_status == "rejected"
             else "review" if eligibility == "pending" or missing_evidence
@@ -545,6 +641,28 @@ def evaluate_opportunity(
             ),
         },
         "criteria": {name: result.as_dict() for name, result in criteria.items()},
-        "evidence_context": {"listing_technologies": recognized_tech},
+        "evidence_context": {
+            "listing_technologies": recognized_tech,
+            "text_technology_mentions": sorted(_contains(content, TECH_TERMS)),
+            "requested_technologies": recognized_tech or sorted(_contains(content, TECH_TERMS)),
+            "company_services_considered": list(allowed_services),
+            "budget_facts": _budget_facts(project),
+            "deadline_state": deadline_state,
+            "available_client_fields": available_client_fields,
+            "verified_criterion_names": [
+                name for name in CRITERIA
+                if criteria[name].provenance and criteria[name].provenance.get("kind") == "verified_source"
+            ],
+            "preliminary_screening": {
+                "review_state": (
+                    "excluded" if eligibility == "ineligible"
+                    else "service_match" if eligibility == "eligible"
+                    else "needs_eligibility_review"
+                ),
+                "known_weight_percent": known_weight,
+                "minimum_possible_score": lower if eligibility != "ineligible" else None,
+                "maximum_possible_score": upper if eligibility != "ineligible" else None,
+            },
+        },
         "semantic_review": dict(semantic_assessment) if semantic_assessment else None,
     }

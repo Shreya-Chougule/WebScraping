@@ -2,7 +2,7 @@
 Pydantic schemas and domain enums for Member 4 Opportunity Assignment Management.
 """
 
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from enum import Enum
 import re
@@ -62,6 +62,9 @@ class TeamMemberInfo(BaseModel):
     is_eligible: bool = True
     current_workload: int = Field(default=0, ge=0)
     max_workload: int = Field(default=5, ge=0)
+    # None means skills have not been recorded. An empty list means an
+    # administrator verified that no skills are currently recorded.
+    skills: Optional[List[str]] = Field(default=None, max_length=30)
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -76,6 +79,25 @@ class TeamMemberInfo(BaseModel):
             and self.availability == AvailabilityStatus.AVAILABLE
             and self.has_capacity
         )
+
+    @field_validator("skills")
+    @classmethod
+    def validate_skills(cls, value: Optional[List[str]]) -> Optional[List[str]]:
+        if value is None:
+            return None
+        normalized = []
+        seen = set()
+        for skill in value:
+            if not isinstance(skill, str):
+                raise ValueError("Employee skills must be text values.")
+            clean = " ".join(skill.split())
+            if not clean or len(clean) > 60 or any(ord(ch) < 32 for ch in clean):
+                raise ValueError("Employee skill entries must contain 1 to 60 printable characters.")
+            key = clean.casefold()
+            if key not in seen:
+                seen.add(key)
+                normalized.append(clean)
+        return normalized
 
 
 class QualifiedOpportunityInfo(BaseModel):
@@ -98,6 +120,7 @@ class QualifiedOpportunityInfo(BaseModel):
     source_name: Optional[str] = None
     client_name: Optional[str] = None
     contact_info: Optional[str] = None
+    required_technologies: List[str] = Field(default_factory=list, max_length=50)
     is_qualified: bool = True
 
     model_config = ConfigDict(from_attributes=True)
@@ -108,6 +131,27 @@ class QualifiedOpportunityInfo(BaseModel):
             self.is_qualified
             and self.qualifying_status.strip().lower() == "approved"
         )
+
+
+class AssignmentRecommendationCandidate(BaseModel):
+    employee_id: str
+    employee_name: str
+    availability: AvailabilityStatus
+    current_workload: int = Field(ge=0)
+    capacity: int = Field(ge=0)
+    skill_fit: Literal["matched", "partial", "no_match", "unknown"]
+    matched_skills: List[str] = Field(default_factory=list)
+    missing_skills: List[str] = Field(default_factory=list)
+    skill_match_percent: Optional[float] = Field(default=None, ge=0, le=100)
+    explanation: str
+
+
+class AssignmentRecommendationResponse(BaseModel):
+    opportunity_id: str
+    required_skills: List[str] = Field(default_factory=list)
+    status: Literal["recommended", "no_eligible_employee", "insufficient_skill_evidence", "no_verified_match"]
+    candidates: List[AssignmentRecommendationCandidate] = Field(default_factory=list)
+    explanation: str
 
 
 class AssignmentRecord(BaseModel):
@@ -583,6 +627,7 @@ class MessageRecord(BaseModel):
     template_version: Optional[int] = None
     subject: Optional[str] = None
     body: str
+    context: Dict[str, str] = Field(default_factory=dict)
     sender_user_id: Optional[str] = None
     delivery_status: DeliveryStatus
     idempotency_key: Optional[str] = None
@@ -660,6 +705,7 @@ class InboundReplyRequest(BaseModel):
     is_opt_out: bool = False
     is_decline: bool = False
     external_message_id: Optional[str] = Field(default=None, max_length=200)
+    idempotency_key: Optional[str] = Field(default=None, max_length=200)
 
 
 class OutreachResponse(BaseModel):
@@ -701,6 +747,7 @@ class FollowUpAction(str, Enum):
     CANCELLED = "cancelled"
     EXECUTION_LOCKED = "execution_locked"
     EXECUTION_UNLOCKED = "execution_unlocked"
+    UPDATED = "updated"
 
 
 class ReminderType(str, Enum):
@@ -845,6 +892,10 @@ class InternalReminderRecord(BaseModel):
     escalation_id: Optional[str] = None
     responsible_user_id: Optional[str] = None
     is_read: bool = False
+    is_resolved: bool = False
+    resolved_at: Optional[datetime] = None
+    resolution: Optional[str] = None
+    due_at: Optional[datetime] = None
     created_at: datetime
 
 
@@ -856,11 +907,13 @@ class InternalReminderListResponse(BaseModel):
 class EscalationCreate(BaseModel):
     reason: EscalationReason
     severity: EscalationSeverity = EscalationSeverity.MEDIUM
+    recipient_role: Optional[str] = Field(default=None, pattern="^(admin|team_manager|employee)$")
     responsible_user_id: Optional[str] = None
     project_id: Optional[str] = None
     contact_id: Optional[str] = None
     follow_up_id: Optional[str] = None
     details: Optional[str] = Field(default=None, max_length=1000)
+    idempotency_key: Optional[str] = Field(default=None, max_length=200)
 
 
 class EscalationRecord(BaseModel):
@@ -1116,12 +1169,23 @@ class CounterofferStatus(str, Enum):
     WITHDRAWN = "WITHDRAWN"
 
 
+class ProposalMilestone(BaseModel):
+    """A proposal checkpoint supplied by an authorized human, never inferred."""
+
+    title: str = Field(min_length=1, max_length=200)
+    deliverable: Optional[str] = Field(default=None, max_length=1000)
+    target_date: Optional[date] = None
+    model_config = ConfigDict(extra="forbid")
+
+
 class ProposalCreate(BaseModel):
     deal_id: str = Field(min_length=1)
     title: str = Field(min_length=1, max_length=200)
     description: Optional[str] = Field(default=None, max_length=4000)
     scope_of_work: Optional[str] = Field(default=None, max_length=4000)
+    objectives: Optional[str] = Field(default=None, max_length=4000)
     deliverables: Optional[str] = Field(default=None, max_length=4000)
+    milestones: List[ProposalMilestone] = Field(default_factory=list, max_length=30)
     assumptions: Optional[str] = Field(default=None, max_length=4000)
     exclusions: Optional[str] = Field(default=None, max_length=4000)
     estimated_timeline: Optional[str] = Field(default=None, max_length=500)
@@ -1147,7 +1211,9 @@ class ProposalUpdate(BaseModel):
     title: Optional[str] = Field(default=None, min_length=1, max_length=200)
     description: Optional[str] = Field(default=None, max_length=4000)
     scope_of_work: Optional[str] = Field(default=None, max_length=4000)
+    objectives: Optional[str] = Field(default=None, max_length=4000)
     deliverables: Optional[str] = Field(default=None, max_length=4000)
+    milestones: Optional[List[ProposalMilestone]] = Field(default=None, max_length=30)
     assumptions: Optional[str] = Field(default=None, max_length=4000)
     exclusions: Optional[str] = Field(default=None, max_length=4000)
     estimated_timeline: Optional[str] = Field(default=None, max_length=500)
@@ -1166,7 +1232,9 @@ class ProposalRecord(BaseModel):
     title: str
     description: Optional[str] = None
     scope_of_work: Optional[str] = None
+    objectives: Optional[str] = None
     deliverables: Optional[str] = None
+    milestones: List[ProposalMilestone] = Field(default_factory=list, max_length=30)
     assumptions: Optional[str] = None
     exclusions: Optional[str] = None
     estimated_timeline: Optional[str] = None

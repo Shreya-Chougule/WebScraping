@@ -1,0 +1,9 @@
+{
+  "name": "scrapescout-batch-h-supabase-cli",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Pinned local Supabase CLI for disposable Batch H integration testing",
+  "devDependencies": {
+    "supabase": "3.6.0"
+  }
+}

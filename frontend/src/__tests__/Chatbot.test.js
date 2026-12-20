@@ -50,7 +50,7 @@ test('AI Assistant page creates a scoped conversation and reports provider failu
   const newChatButtons = screen.getAllByRole('button', { name: /New Chat/i });
   fireEvent.click(newChatButtons[0]);
   fireEvent.click(await screen.findByRole('button', { name: /Find projects related to Artificial Intelligence/i }));
-  expect(await screen.findByRole('alert')).toHaveTextContent(/couldn’t get a response just now/i);
+  expect(await screen.findByRole('alert')).toHaveTextContent(/could not reach the backend/i);
   expect(api.post).toHaveBeenCalledWith('/chat', expect.objectContaining({ message: expect.stringContaining('Artificial Intelligence') }));
   expect(screen.queryByText('Here are three opportunities')).not.toBeInTheDocument();
 });
@@ -128,7 +128,7 @@ test('New Chat starts empty and selecting the previous local conversation does n
   const input = await screen.findByRole('textbox', { name: 'Message the assistant' });
   fireEvent.change(input, { target: { value: 'Explain a Python project' } });
   fireEvent.click(screen.getByRole('button', { name: 'Send message' }));
-  expect(await screen.findByRole('alert')).toHaveTextContent(/couldn.t get a response just now/i);
+  expect(await screen.findByRole('alert')).toHaveTextContent(/could not reach the backend/i);
 
   fireEvent.click(screen.getAllByRole('button', { name: /New Chat/i })[0]);
   expect(within(screen.getByRole('log')).getByText(/Ask a question in your own words/)).toBeInTheDocument();

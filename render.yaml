@@ -22,5 +22,35 @@ services:
         value: "true"
       - key: AUTH_MODE
         value: "supabase"
+      - key: SCRAPING_PROVIDER
+        value: "scraperapi"
+      - key: SCRAPER_API_KEY
+        sync: false
+      - key: OUTBOUND_EMAIL_PROVIDER
+        value: ""
+      - key: RESEND_API_KEY
+        sync: false
+      - key: RESEND_FROM_EMAIL
+        sync: false
+      - key: EXTERNAL_EMAIL_DISPATCH_ENABLED
+        value: "false"
+      - key: TRUELANCER_AUTOMATED_DISCOVERY_ENABLED
+        value: "true"
+      - key: TRUELANCER_DISCOVERY_MAX_PAGES
+        value: "3"
+      - key: QUALIFICATION_ATOMIC_RPC_ENABLED
+        value: "true"
+      - key: INTAKE_PROMOTION_ENABLED
+        value: "false"
+      - key: AUTOMATIC_INITIAL_QUALIFICATION_ENABLED
+        value: "false"
       - key: SCHEDULER_ENABLED
+        value: "false"
+      - key: AGENT_ACTION_PERSISTENCE_ENABLED
+        value: "false"
+      - key: AGENT_WORKFLOW_PERSISTENCE_ENABLED
+        value: "false"
+      - key: AGENT_AUTOMATION_WORKER_ENABLED
+        value: "false"
+      - key: AGENT_AUTOMATION_EVENT_LEDGER_ENABLED
         value: "false"

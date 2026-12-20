@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { EmptyState, LoadingState, StatusBanner } from '../components/FeedbackStates';
+import ReadableRecord from '../components/ReadableRecord';
+import useBusinessDataRefresh from '../hooks/useBusinessDataRefresh';
 
 const CONFIG = {
   knowledge: { title: 'Company Knowledge Base', endpoints: [['Documents', '/knowledge/documents', 'documents']] },
@@ -102,6 +104,12 @@ export default function BusinessModulePage({ module, api, currentUser, demoMode 
   }, [api, config, currentUser?.role, demoMode, fields.dealId, module, selectedId]);
 
   useEffect(() => { refresh(); }, [refresh]);
+  useBusinessDataRefresh(refresh, {
+    knowledge: ['knowledge'], communications: ['communications', 'followups', 'notifications', 'dashboard'],
+    followups: ['followups', 'communications', 'notifications', 'dashboard'],
+    deals: ['deals', 'proposals', 'notifications', 'dashboard'],
+    proposals: ['proposals', 'deals', 'notifications', 'dashboard'],
+  }[module] || []);
 
   useEffect(() => {
     if (module !== 'knowledge' || loading || !api) return;
@@ -221,7 +229,7 @@ export default function BusinessModulePage({ module, api, currentUser, demoMode 
                 return <article className={`deal-kanban-card ${selectedId === deal.id ? 'selected' : ''}`} key={deal.id}>
                   <button className="deal-kanban-select" type="button" aria-pressed={selectedId === deal.id} onClick={() => { setSelectedId(deal.id); setDetail(null); }}>
                     <strong>{deal.title || 'Untitled deal'}</strong>
-                    <span>{owner?.full_name || owner?.email || (deal.owner_user_id ? `Owner ${deal.owner_user_id}` : 'Unassigned')}</span>
+                    <span>{owner?.full_name || owner?.email || (deal.owner_user_id ? 'Assigned owner' : 'Unassigned')}</span>
                     <span>{deal.status ? stageTitle(deal.status) : stageTitle(category)}</span>
                     {deal.next_action && <small>Next: {deal.next_action}</small>}
                     {deal.expected_close_at && <small>Expected close: {new Date(deal.expected_close_at).toLocaleDateString()}</small>}
@@ -236,7 +244,7 @@ export default function BusinessModulePage({ module, api, currentUser, demoMode 
       {!demoMode && ['communications', 'followups', 'deals', 'proposals'].includes(module) && <div className="form-group" style={{ maxWidth: 640 }}>
         <label htmlFor="business-project-select">Approved organization opportunity</label>
         <select id="business-project-select" value={fields.projectId || ''} onChange={(event) => setFields((current) => ({ ...current, projectId: event.target.value, contactId: '', dealContact: '' }))}>
-          <option value="">Select an approved opportunity</option>{eligibleProjects.map((item) => <option key={item.id} value={item.id}>{item.title || item.id}</option>)}
+          <option value="">Select an approved opportunity</option>{eligibleProjects.map((item) => <option key={item.id} value={item.id}>{item.title || 'Untitled opportunity'}</option>)}
         </select>
         {!eligibleProjects.length && <small className="muted-text">No approved opportunity is available. Private intake records are not assignable.</small>}
       </div>}
@@ -248,7 +256,7 @@ export default function BusinessModulePage({ module, api, currentUser, demoMode 
             <div className="business-record-list">{value.records.map((record) => (
               <button type="button" className="business-record" key={record.id || JSON.stringify(record)}
                 aria-pressed={record.id === selectedId} onClick={() => { setSelectedId(record.id || ''); setDetail(null); }}>
-                <strong>{record.title || record.name || record.subject || record.id || 'Record'}</strong>
+                <strong>{record.title || record.name || record.subject || 'Untitled record'}</strong>
                 <span>{record.status || record.stage || record.role || ''}</span>
               </button>
             ))}</div>}
@@ -256,7 +264,7 @@ export default function BusinessModulePage({ module, api, currentUser, demoMode 
       ))}
 
       {selected && <section className="business-module-detail" aria-label="Selected record details">
-        <h3>Selected record</h3><pre>{JSON.stringify(detail || selected, null, 2)}</pre>
+        <h3>Selected record</h3><ReadableRecord value={detail || selected} />
         {module === 'communications' && sections.Conversations?.records.some((item) => item.id === selected.id) &&
           <button type="button" disabled={busy} onClick={() => loadDetail(`/communications/conversations/${encodeURIComponent(selected.id)}`)}>Load conversation history</button>}
         {module === 'deals' && sections.Deals?.records.some((item) => item.id === selected.id) && <div className="business-module-actions">
@@ -322,7 +330,7 @@ export default function BusinessModulePage({ module, api, currentUser, demoMode 
 
       {module === 'followups' && canManage && <div className="business-module-actions">
         <h3>Follow-up actions</h3>
-        <label htmlFor="followup-contact">{demoMode ? 'Contact ID' : 'Contact'}</label>{demoMode ? <input id="followup-contact" value={fields.contactId || contactId} onChange={setField('contactId')} required /> : <select id="followup-contact" value={fields.contactId || contactId} onChange={setField('contactId')} required><option value="">Select a contact</option>{projectContacts.map((contact) => <option key={contact.id} value={contact.id}>{contact.name || contact.email || contact.id}</option>)}</select>}
+        <label htmlFor="followup-contact">{demoMode ? 'Contact ID' : 'Contact'}</label>{demoMode ? <input id="followup-contact" value={fields.contactId || contactId} onChange={setField('contactId')} required /> : <select id="followup-contact" value={fields.contactId || contactId} onChange={setField('contactId')} required><option value="">Select a contact</option>{projectContacts.map((contact) => <option key={contact.id} value={contact.id}>{contact.name || contact.email || 'Contact'}</option>)}</select>}
         <label htmlFor="followup-body">Follow-up note</label><textarea id="followup-body" value={fields.followupBody || ''} onChange={setField('followupBody')} />
         <label htmlFor="followup-due">Due at (local time; blank schedules 72 hours from now)</label><input id="followup-due" type="datetime-local" value={fields.followupDue || ''} onChange={setField('followupDue')} />
         <button type="button" disabled={busy || !projectId || !(fields.contactId || contactId) || !(fields.followupBody || '').trim()} onClick={() => perform('/follow-ups', { project_id: projectId, contact_id: fields.contactId || contactId, ...(fields.followupDue ? { due_at: new Date(fields.followupDue).toISOString() } : { interval_hours: 72 }), body: fields.followupBody.trim(), mode: 'manual', channel: 'email', idempotency_key: `followup-${window.crypto?.randomUUID?.() || Date.now()}` })}>Create manual follow-up</button>
@@ -348,14 +356,14 @@ export default function BusinessModulePage({ module, api, currentUser, demoMode 
       {module === 'deals' && canManage && <div className="business-module-actions">
         <h3>Deal actions</h3>
         <label htmlFor="deal-title">Deal title</label><input id="deal-title" value={fields.dealTitle || ''} onChange={setField('dealTitle')} maxLength={200} />
-        <label htmlFor="deal-contact">{demoMode ? 'Contact ID' : 'Contact'}</label>{demoMode ? <input id="deal-contact" value={fields.dealContact || contactId} onChange={setField('dealContact')} /> : <select id="deal-contact" value={fields.dealContact || ''} onChange={setField('dealContact')}><option value="">Select a contact for this opportunity</option>{projectContacts.map((contact) => <option key={contact.id} value={contact.id}>{contact.name || contact.email || contact.id}</option>)}</select>}
+        <label htmlFor="deal-contact">{demoMode ? 'Contact ID' : 'Contact'}</label>{demoMode ? <input id="deal-contact" value={fields.dealContact || contactId} onChange={setField('dealContact')} /> : <select id="deal-contact" value={fields.dealContact || ''} onChange={setField('dealContact')}><option value="">Select a contact for this opportunity</option>{projectContacts.map((contact) => <option key={contact.id} value={contact.id}>{contact.name || contact.email || 'Contact'}</option>)}</select>}
         <button type="button" disabled={busy || !(fields.dealTitle || '').trim() || !(fields.dealContact || contactId)} onClick={() => perform('/deals', { project_id: projectId, contact_id: fields.dealContact || contactId, title: fields.dealTitle.trim() })}>Create deal</button>
         {selected && sections.Deals?.records.some((item) => item.id === selected.id) && <>
           <label htmlFor="deal-edit-title">Update title</label><input id="deal-edit-title" value={fields.dealEditTitle ?? selected.title ?? ''} onChange={setField('dealEditTitle')} maxLength={200} />
           <label htmlFor="deal-edit-description">Description</label><textarea id="deal-edit-description" value={fields.dealDescription ?? selected.description ?? ''} onChange={setField('dealDescription')} maxLength={4000} />
           <label htmlFor="deal-next-action">Next action</label><input id="deal-next-action" value={fields.nextAction ?? selected.next_action ?? ''} onChange={setField('nextAction')} maxLength={500} />
           <button type="button" disabled={busy || !String(fields.dealEditTitle ?? selected.title ?? '').trim()} onClick={() => perform(`/deals/${encodeURIComponent(selected.id)}`, { title: String(fields.dealEditTitle ?? selected.title ?? '').trim(), description: fields.dealDescription ?? selected.description ?? null, next_action: fields.nextAction ?? selected.next_action ?? null }, 'patch')}>Save deal details</button>
-          {isAdmin && <fieldset><legend>Reassign deal owner</legend><label htmlFor="deal-owner">Organization member</label><select id="deal-owner" value={fields.dealOwner || ''} onChange={setField('dealOwner')}><option value="">Select an active member</option>{teamMembers.filter((member) => member.id && member.is_active !== false).map((member) => <option key={member.id} value={member.id}>{member.full_name || member.email || member.id}</option>)}</select><label htmlFor="deal-owner-reason">Reason</label><input id="deal-owner-reason" value={fields.dealOwnerReason || ''} onChange={setField('dealOwnerReason')} maxLength={500} /><button type="button" disabled={busy || !fields.dealOwner || !(fields.dealOwnerReason || '').trim()} onClick={() => perform(`/deals/${encodeURIComponent(selected.id)}/reassign`, { owner_user_id: fields.dealOwner, reason: fields.dealOwnerReason.trim() })}>Reassign owner</button></fieldset>}
+          {isAdmin && <fieldset><legend>Reassign deal owner</legend><label htmlFor="deal-owner">Organization member</label><select id="deal-owner" value={fields.dealOwner || ''} onChange={setField('dealOwner')}><option value="">Select an active member</option>{teamMembers.filter((member) => member.id && member.is_active !== false).map((member) => <option key={member.id} value={member.id}>{member.full_name || member.email || 'Organization member'}</option>)}</select><label htmlFor="deal-owner-reason">Reason</label><input id="deal-owner-reason" value={fields.dealOwnerReason || ''} onChange={setField('dealOwnerReason')} maxLength={500} /><button type="button" disabled={busy || !fields.dealOwner || !(fields.dealOwnerReason || '').trim()} onClick={() => perform(`/deals/${encodeURIComponent(selected.id)}/reassign`, { owner_user_id: fields.dealOwner, reason: fields.dealOwnerReason.trim() })}>Reassign owner</button></fieldset>}
           {nextOpenStage(selected) && <button type="button" disabled={busy} onClick={() => perform(`/deals/${encodeURIComponent(selected.id)}/stage`, { stage: nextOpenStage(selected) }, 'patch')}>Advance to {stageTitle(nextOpenStage(selected))}</button>}
           <label htmlFor="deal-note">Internal note</label><textarea id="deal-note" value={fields.dealNote || ''} onChange={setField('dealNote')} maxLength={4000} />
           <button type="button" disabled={busy || !(fields.dealNote || '').trim()} onClick={() => perform(`/deals/${encodeURIComponent(selected.id)}/notes`, { note: fields.dealNote.trim() })}>Add internal note</button>

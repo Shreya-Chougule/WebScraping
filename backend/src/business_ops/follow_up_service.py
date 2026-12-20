@@ -30,6 +30,7 @@ from .models import (
     FollowUpRecord,
     FollowUpScheduleRequest,
     FollowUpStatus,
+    EscalationListResponse,
     InternalReminderListResponse,
     InternalReminderRecord,
     ReminderType,
@@ -369,6 +370,77 @@ class FollowUpService:
             return record
 
     schedule_follow_up = create_follow_up
+
+    def update_follow_up_task(
+        self, follow_up_id: str, *, context: TrustedBusinessContext,
+        idempotency_key: str, stage: Optional[int] = None,
+        interval_hours: Optional[int] = None, template_id: Optional[str] = None,
+        subject: Optional[str] = None, body: Optional[str] = None,
+        changed_fields: frozenset[str] = frozenset(),
+    ) -> FollowUpRecord:
+        """Edit only an unapproved manual task under the saved follow-up policy."""
+        if not isinstance(context, TrustedBusinessContext) or self.context != context:
+            raise FollowUpAuthorizationError("A verified organization membership is required.")
+        if context.role not in {"admin", "employee"}:
+            raise FollowUpAuthorizationError("This role cannot update follow-up tasks.")
+        if not idempotency_key or len(idempotency_key) > 200:
+            raise FollowUpError("A valid follow-up update request identifier is required.")
+        allowed_fields = {"stage", "interval_hours", "template_id", "subject", "body"}
+        if not changed_fields or not changed_fields <= allowed_fields:
+            raise FollowUpError("Choose at least one supported follow-up field to update.")
+        record = self.repository.get_follow_up(follow_up_id)
+        if record is None:
+            raise FollowUpNotFoundError("The follow-up is unavailable in the active organization.")
+        self._authorize_follow_up(record, mutation=True)
+        if record.status != FollowUpStatus.PENDING or record.mode != FollowUpMode.MANUAL or record.approved_at is not None:
+            raise FollowUpBlockedError("Only an unapproved manual follow-up can be edited.")
+        conversation = self.repository.get_conversation(record.conversation_id) if record.conversation_id else None
+        if conversation is None:
+            raise FollowUpNotFoundError("The follow-up conversation is unavailable.")
+        stop_reason = self._stop_reason(conversation.project_id, conversation.contact_id)
+        if stop_reason:
+            raise FollowUpBlockedError(f"This follow-up can no longer be updated. {stop_reason}")
+        config = self.get_config(record.project_id)
+        if config is None or not config.enabled:
+            raise FollowUpBlockedError("An enabled saved follow-up policy is required.")
+        next_stage = stage if stage is not None else record.stage
+        if next_stage < 1 or next_stage > len(config.interval_hours):
+            raise FollowUpError("The selected stage is not present in the saved follow-up policy.")
+        approved_interval = config.interval_hours[next_stage - 1]
+        if interval_hours is not None and interval_hours != approved_interval:
+            raise FollowUpError("The requested interval does not match the saved follow-up policy.")
+        due_at = record.due_at
+        if "stage" in changed_fields or "interval_hours" in changed_fields:
+            due_at = datetime.now(timezone.utc) + timedelta(hours=approved_interval)
+        now = datetime.now(timezone.utc)
+        updated = record.model_copy(update={
+            "stage": next_stage, "due_at": due_at,
+            "template_id": template_id if "template_id" in changed_fields else record.template_id,
+            "subject": subject if "subject" in changed_fields else record.subject,
+            "body": body if "body" in changed_fields else record.body,
+            "max_retries": config.max_retries, "updated_at": now,
+            "history": record.history + [FollowUpHistoryEntry(
+                id=str(uuid.uuid4()), follow_up_id=record.id, action=FollowUpAction.UPDATED,
+                actor_user_id=context.user_id, details="Pending manual follow-up updated under saved policy.",
+                created_at=now,
+            )],
+        })
+        data_patch = {"stage": next_stage, "max_retries": config.max_retries}
+        for field in ("template_id", "subject", "body"):
+            if field in changed_fields:
+                data_patch[field] = getattr(updated, field)
+        persistent_update = getattr(self.repository, "update_follow_up_task", None)
+        if callable(persistent_update):
+            try:
+                return persistent_update(updated, expected_updated_at=record.updated_at,
+                    data_patch=data_patch, idempotency_key=idempotency_key)
+            except PermissionError as exc:
+                raise FollowUpAuthorizationError("Follow-up update is outside the active organization scope.") from exc
+            except Exception as exc:
+                if "conflict" in str(exc).lower() or "version" in str(exc).lower():
+                    raise FollowUpError("The follow-up changed while you were editing it. Refresh and try again.") from exc
+                raise FollowUpError("Follow-up update could not be saved.") from exc
+        return self.repository.update_follow_up(updated)
 
     def approve_follow_up(
         self,
@@ -726,6 +798,72 @@ class FollowUpService:
             )
         return reminder
 
+    def resolve_reminder(
+        self, reminder_id: str, *, context: TrustedBusinessContext,
+        resolution: str, idempotency_key: str,
+    ) -> InternalReminderRecord:
+        if not isinstance(context, TrustedBusinessContext) or (self.context is not None and context != self.context):
+            raise FollowUpAuthorizationError("A verified organization membership is required.")
+        if context.role not in {"admin", "employee"}:
+            raise FollowUpAuthorizationError("Only an authorized reminder recipient can resolve this reminder.")
+        resolution = resolution.strip() if isinstance(resolution, str) else ""
+        if not resolution or len(resolution) > 500:
+            raise FollowUpError("A short resolution note is required.")
+        if not idempotency_key or len(idempotency_key) > 200:
+            raise FollowUpError("A valid reminder resolution request identifier is required.")
+        try:
+            reminder = self.repository.resolve_reminder(
+                reminder_id, context.user_id, resolution, idempotency_key
+            )
+        except PermissionError as exc:
+            raise FollowUpAuthorizationError("Reminder is not assigned to the current user.") from exc
+        except RepositoryInvariantError as exc:
+            raise FollowUpError("This reminder was already resolved with different content.") from exc
+        if reminder is None:
+            raise FollowUpNotFoundError("Reminder is not available in the current user's scope.")
+        return reminder
+
+    def create_internal_reminder(
+        self, *, context: TrustedBusinessContext, project_id: str, title: str,
+        message: str, due_at: Optional[datetime] = None,
+        follow_up_id: Optional[str] = None, idempotency_key: str,
+    ) -> InternalReminderRecord:
+        """Create a private, idempotent reminder for the authenticated member."""
+        if not isinstance(context, TrustedBusinessContext) or (self.context is not None and context != self.context):
+            raise FollowUpAuthorizationError("A verified organization membership is required.")
+        if context.role not in {"admin", "employee"}:
+            raise FollowUpAuthorizationError("This role cannot create a private reminder in the persisted schema.")
+        if not idempotency_key or len(idempotency_key) > 200:
+            raise FollowUpError("A valid reminder request identifier is required.")
+        self._authorize_project(project_id, mutation=True)
+        if follow_up_id:
+            follow_up = self.repository.get_follow_up(follow_up_id)
+            if follow_up is None or follow_up.project_id != project_id:
+                raise FollowUpNotFoundError("The follow-up is outside the active opportunity.")
+            self._authorize_follow_up(follow_up)
+        if due_at is not None:
+            due_at = self._utc(due_at)
+        reminder_id = str(uuid.uuid5(
+            uuid.NAMESPACE_URL,
+            f"scrapescout:reminder:{context.organization_id}:{context.user_id}:{idempotency_key}",
+        ))
+        reminder = InternalReminderRecord(
+            id=reminder_id, reminder_type=ReminderType.OPPORTUNITY_ATTENTION,
+            title=title.strip(), message=message.strip(), project_id=project_id,
+            follow_up_id=follow_up_id, responsible_user_id=context.user_id,
+            due_at=due_at, created_at=datetime.now(timezone.utc),
+        )
+        get_reminder = getattr(self.repository, "get_reminder", None)
+        existing = get_reminder(reminder_id) if callable(get_reminder) else None
+        if existing is not None:
+            if (existing.title != reminder.title or existing.message != reminder.message
+                    or existing.project_id != reminder.project_id or existing.due_at != reminder.due_at
+                    or existing.follow_up_id != reminder.follow_up_id
+                    or existing.responsible_user_id != context.user_id):
+                raise FollowUpError("This reminder request identifier was already used for different content.")
+            return existing
+        return self.repository.create_reminder(reminder)
+
     def create_escalation(self, payload: EscalationCreate) -> EscalationRecord:
         self._actor(None)
         if self.context is not None and not payload.project_id:
@@ -734,7 +872,7 @@ class FollowUpService:
             self._authorize_project(payload.project_id, mutation=True)
         if self.context is not None and payload.responsible_user_id not in (None, self.context.user_id):
             # A request cannot route an escalation to an arbitrary user. The
-            # notification resolver may separately validate an authorized recipient.
+            # trusted resolver below chooses a capability-verified recipient.
             raise FollowUpAuthorizationError("Escalation recipient must be resolved by trusted policy.")
         if self.context is not None and payload.contact_id:
             contact = self.repository.get_contact(payload.contact_id)
@@ -745,11 +883,35 @@ class FollowUpService:
             if follow_up is None or follow_up.project_id != payload.project_id or (payload.contact_id and follow_up.contact_id != payload.contact_id):
                 raise FollowUpAuthorizationError("Escalation follow-up relationship is invalid.")
         now = datetime.now(timezone.utc)
+        escalation_id = (str(uuid.uuid5(uuid.NAMESPACE_URL,
+            f"scrapescout:escalation:{self.context.organization_id}:{self.context.user_id}:{payload.idempotency_key}"))
+            if self.context is not None and payload.idempotency_key else str(uuid.uuid4()))
+        recipient_user_id = self.context.user_id if self.context is not None else payload.responsible_user_id
+        if self.context is not None and self.recipient_resolver is not None:
+            resolve_targets = getattr(self.recipient_resolver, "authorized_escalation_targets", None)
+            if callable(resolve_targets):
+                try:
+                    recipients = resolve_targets(context=self.context, recipient_role=payload.recipient_role)
+                except Exception as exc:
+                    raise FollowUpAuthorizationError("An authorized escalation recipient could not be verified.") from exc
+                if not recipients:
+                    raise FollowUpAuthorizationError("No active organization member with the requested escalation-review capability is available.")
+                recipient_user_id = recipients[0].user_id
+        elif payload.recipient_role is not None:
+            raise FollowUpAuthorizationError("A trusted organization recipient resolver is required for the requested escalation role.")
+        existing = self.repository.get_escalation(escalation_id)
+        if existing is not None:
+            if (existing.reason != payload.reason or existing.severity != payload.severity
+                    or existing.project_id != payload.project_id or existing.contact_id != payload.contact_id
+                    or existing.follow_up_id != payload.follow_up_id or existing.details != payload.details
+                    or existing.responsible_user_id != recipient_user_id):
+                raise FollowUpError("This escalation request identifier was already used for different content.")
+            return existing
         escalation = EscalationRecord(
-            id=str(uuid.uuid4()),
+            id=escalation_id,
             reason=payload.reason,
             severity=payload.severity,
-            responsible_user_id=(self.context.user_id if self.context is not None else payload.responsible_user_id),
+            responsible_user_id=recipient_user_id,
             project_id=payload.project_id,
             contact_id=payload.contact_id,
             follow_up_id=payload.follow_up_id,
@@ -786,6 +948,10 @@ class FollowUpService:
         if escalation is None:
             raise FollowUpError(f"Escalation '{escalation_id}' was not found.")
         self._authorize_escalation(escalation, mutation=True)
+        if escalation.acknowledged_at is not None:
+            return escalation
+        if escalation.status == EscalationStatus.RESOLVED:
+            return escalation
         now = datetime.now(timezone.utc)
         actor = actor_user_id
         escalation = escalation.model_copy(update={
@@ -810,13 +976,17 @@ class FollowUpService:
         if escalation is None:
             raise FollowUpError(f"Escalation '{escalation_id}' was not found.")
         self._authorize_escalation(escalation, mutation=True)
-        now = datetime.now(timezone.utc)
-        actor = actor_user_id
         final_resolution = (
             resolution
             or (payload.resolution if payload else None)
             or "Resolved."
         )
+        if escalation.status == EscalationStatus.RESOLVED:
+            if escalation.resolution == final_resolution:
+                return escalation
+            raise FollowUpError("A resolved escalation cannot be reopened with a different resolution.")
+        now = datetime.now(timezone.utc)
+        actor = actor_user_id
         escalation = escalation.model_copy(update={
             "status": EscalationStatus.RESOLVED,
             "resolved_by": actor,
@@ -826,3 +996,21 @@ class FollowUpService:
             "history": escalation.history + [{"action": "resolved", "at": now.isoformat()}],
         })
         return self.repository.update_escalation(escalation)
+
+    def list_escalations(
+        self, *, project_id: Optional[str] = None, active_only: bool = False,
+        limit: int = 100, offset: int = 0,
+    ) -> EscalationListResponse:
+        rows, total = self.repository.list_escalations(
+            project_id=project_id, active_only=active_only, limit=limit, offset=offset,
+        )
+        if self.context is not None:
+            visible = []
+            for row in rows:
+                try:
+                    self._authorize_escalation(row)
+                except (BusinessAuthorizationError, FollowUpAuthorizationError, FollowUpNotFoundError):
+                    continue
+                visible.append(row)
+            rows, total = visible, len(visible)
+        return EscalationListResponse(escalations=rows, total=total)

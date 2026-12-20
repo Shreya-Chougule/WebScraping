@@ -38,6 +38,7 @@ from typing import Optional, Any, Callable
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
+from apscheduler.triggers.date import DateTrigger
 from apscheduler.triggers.interval import IntervalTrigger
 
 try:
@@ -338,6 +339,18 @@ def build_trigger_for_schedule(schedule: dict):
     tz = _resolve_timezone(schedule.get("timezone"))
     time_of_day = schedule.get("time_of_day") or "09:00"
 
+    if frequency == "once":
+        raw_run_at = schedule.get("run_at")
+        try:
+            run_at = raw_run_at if isinstance(raw_run_at, datetime) else datetime.fromisoformat(
+                str(raw_run_at).replace("Z", "+00:00")
+            )
+        except (TypeError, ValueError) as exc:
+            raise ValueError("One-time schedules require an ISO-8601 run_at timestamp.") from exc
+        if run_at.tzinfo is None or run_at.utcoffset() is None:
+            raise ValueError("One-time schedule timestamps must include a timezone offset.")
+        return DateTrigger(run_date=run_at.astimezone(tz), timezone=tz)
+
     if frequency == "daily":
         hour, minute = _parse_time_of_day(time_of_day)
         return CronTrigger(hour=hour, minute=minute, timezone=tz)
@@ -386,7 +399,7 @@ def build_trigger_for_schedule(schedule: dict):
         raise ValueError("Custom schedules require either cron_expression or interval_minutes.")
 
     raise ValueError(
-        f"Unsupported schedule frequency '{frequency}'. Expected daily, weekly, monthly, or custom."
+        f"Unsupported schedule frequency '{frequency}'. Expected once, daily, weekly, monthly, or custom."
     )
 
 

@@ -474,7 +474,7 @@ test('keeps six primary sections and opens existing modules from the card worksp
       return Promise.resolve({ ok: true, json: () => Promise.resolve({
         capabilities_evaluated: ['discover_opportunities'],
         total_platforms: 1,
-        platforms: [{ platform_key: 'truelancer', display_name: 'Truelancer', base_url: 'https://www.truelancer.com', integration_status: 'manual_fallback', capabilities: { discover_opportunities: 'manual_only' }, compliance: { allows_automated_discovery: false } }],
+        platforms: [{ platform_key: 'truelancer', display_name: 'Truelancer', base_url: 'https://www.truelancer.com', integration_status: 'connected', capabilities: { discover_opportunities: 'authorized_provider' }, compliance: { allows_automated_discovery: true }, automated_discovery_available: true, automated_discovery_max_pages: 3, automated_discovery_requires_admin: true, automated_discovery_reason: null }],
       }) });
     }
     if (urlStr.includes('/scraping-runs')) {
@@ -508,17 +508,16 @@ test('keeps six primary sections and opens existing modules from the card worksp
   ]);
   await navigateToProjectPage('Sources & keywords');
   expect(await screen.findByText(/Platform Integrations & Capabilities/i)).toBeInTheDocument();
-  expect(screen.getAllByText('Discovery gated').length).toBeGreaterThanOrEqual(2);
-  expect(screen.getByRole('button', { name: /Fetch from Truelancer \(disabled\)/i }).getAttribute('title'))
-    .toMatch(/marketplace permission is unresolved/i);
+  expect(screen.getByText('ScraperAPI ready')).toBeInTheDocument();
+  expect(screen.getByRole('button', { name: 'Fetch from Truelancer' })).toBeEnabled();
   expect(screen.getByText(/Planned Freelance Sources/i)).toBeInTheDocument();
   expect(screen.getByText('PeoplePerHour')).toBeInTheDocument();
   expect(screen.getAllByText(/Planned · Not Connected/i).length).toBe(4);
 
   await navigateToProjectPage('Scraping activity');
   expect(await screen.findByRole('heading', { name: /Scraping Run History/i })).toBeInTheDocument();
-  expect(await screen.findByRole('status')).toHaveTextContent(/live automated discovery and its run ledger are gated/i);
-  expect(screen.getByText(/Truelancer permission has not been established/i)).toBeInTheDocument();
+  expect(await screen.findByRole('status')).toHaveTextContent(/discovery status is shown by the backend capability response/i);
+  expect(screen.queryByText(/Truelancer discovery is disabled by server configuration/i)).not.toBeInTheDocument();
   expect(screen.queryByText('SUCCESS')).not.toBeInTheDocument();
 
   fireEvent.click(screen.getByRole('button', { name: /^Settings$/i }));
@@ -596,7 +595,7 @@ test('toggles light and dark theme and persists preference in localStorage', asy
   await settleAsyncAppUpdates();
 });
 
-test('keeps live Truelancer discovery disabled pending marketplace permission', async () => {
+test('keeps Truelancer discovery disabled when backend capability configuration is off', async () => {
   localStorage.setItem('scrapescout_token', 'mock-token');
   localStorage.setItem('scrapescout_user', JSON.stringify(mockUser));
 
@@ -618,10 +617,156 @@ test('keeps live Truelancer discovery disabled pending marketplace permission', 
 
   const fetchBtn = await screen.findByRole('button', { name: /Fetch from Truelancer \(disabled\)/i });
   expect(fetchBtn).toBeDisabled();
-  expect(fetchBtn.getAttribute('title')).toMatch(/marketplace permission is unresolved/i);
+  expect(fetchBtn.getAttribute('title')).toMatch(/server configuration/i);
   fireEvent.click(fetchBtn);
   expect(discoveryRequests).toHaveLength(0);
   expect(screen.queryByLabelText(/Manual fetch summary/i)).not.toBeInTheDocument();
+  await settleAsyncAppUpdates();
+});
+
+test('uses the backend discovery capability and reports partial persistence without claiming success', async () => {
+  let dashboardCalls = 0;
+  let discoveryPayload = null;
+  const fetchSpy = renderAuthenticatedAppWithFetch((url, options = {}) => {
+    const path = String(url);
+    if (path.includes('/auth/me')) return Promise.resolve(jsonResponse(mockUser));
+    if (path.includes('/platforms/capabilities')) return Promise.resolve(jsonResponse({
+      total_platforms: 1,
+      capabilities_evaluated: ['discover_opportunities'],
+      platforms: [{
+        platform_key: 'truelancer', display_name: 'Truelancer', base_url: 'https://www.truelancer.com',
+        integration_status: 'connected', capabilities: { discover_opportunities: 'authorized_provider' },
+        compliance: { allows_automated_discovery: true }, automated_discovery_available: true,
+        automated_discovery_max_pages: 3, automated_discovery_requires_admin: true,
+        automated_discovery_reason: null,
+      }],
+    }));
+    if (path.includes('/platforms/truelancer/discover') && options.method === 'POST') {
+      discoveryPayload = JSON.parse(options.body);
+      return Promise.resolve(jsonResponse({
+        run_status: 'partial_success', records_examined: 3, records_extracted: 2,
+        records_persistence_succeeded: 1, records_persistence_failed: 1,
+        records_matching_filters: 1, records_skipped_duplicate_in_batch: 0,
+        warnings: ['One valid listing could not be saved.'],
+      }));
+    }
+    if (path.includes('/analytics/dashboard')) {
+      dashboardCalls += 1;
+      return Promise.resolve(jsonResponse(mockAnalytics));
+    }
+    return Promise.resolve(emptyWorkspaceResponse(url));
+  });
+
+  await navigateToProjectPage('Sources & keywords');
+  const button = await screen.findByRole('button', { name: 'Fetch from Truelancer' });
+  expect(button).toBeEnabled();
+  fireEvent.click(button);
+
+  expect(await screen.findByRole('alert')).toHaveTextContent(/finished with partial_success status/i);
+  expect(screen.getByRole('alert')).toHaveTextContent(/1 valid listing persisted or safely reused/i);
+  expect(screen.getByRole('alert')).toHaveTextContent(/1 persistence failures/i);
+  expect(screen.queryByText(/Truelancer discovery finished:/i)).not.toBeInTheDocument();
+  expect(discoveryPayload).toMatchObject({ max_pages: 1, query: 'public freelance listings' });
+  await waitFor(() => expect(dashboardCalls).toBeGreaterThanOrEqual(2));
+  await navigateToProjectPage('Private Discovery Intake');
+  expect(fetchSpy.mock.calls.some(([url]) => String(url).includes('/platforms/intakes'))).toBe(true);
+  await settleAsyncAppUpdates();
+});
+
+test('reports automatic eligibility, promotion, saved evaluation and preserved history counts', async () => {
+  const fetchSpy = renderAuthenticatedAppWithFetch((url, options = {}) => {
+    const path = String(url);
+    if (path.includes('/auth/me')) return Promise.resolve(jsonResponse(mockUser));
+    if (path.includes('/platforms/capabilities')) return Promise.resolve(jsonResponse({
+      total_platforms: 1,
+      capabilities_evaluated: ['discover_opportunities'],
+      platforms: [{
+        platform_key: 'truelancer', display_name: 'Truelancer', base_url: 'https://www.truelancer.com',
+        integration_status: 'connected', capabilities: { discover_opportunities: 'authorized_provider' },
+        compliance: { allows_automated_discovery: true }, automated_discovery_available: true,
+        automated_discovery_max_pages: 3, automated_discovery_requires_admin: true,
+        automated_discovery_reason: null,
+      }],
+    }));
+    if (path.includes('/platforms/truelancer/discover') && options.method === 'POST') {
+      return Promise.resolve(jsonResponse({
+        run_status: 'success', records_examined: 15, records_extracted: 14,
+        records_persistence_succeeded: 14, records_persistence_failed: 0,
+        records_matching_filters: 14, records_skipped_duplicate_in_batch: 0,
+        records_eligibility_eligible: 3, records_eligibility_pending: 9,
+        records_eligibility_ineligible: 2, records_qualification_approved: 0,
+        records_qualification_pending: 12, records_qualification_rejected: 2,
+        records_automatically_promoted: 3, records_qualification_persisted: 0,
+        records_qualification_existing_preserved: 3,
+        records_qualification_persistence_failed: 0,
+        automatic_qualification_available: true,
+      }));
+    }
+    if (path.includes('/analytics/dashboard')) return Promise.resolve(jsonResponse(mockAnalytics));
+    return Promise.resolve(emptyWorkspaceResponse(url));
+  });
+
+  await navigateToProjectPage('Sources & keywords');
+  fireEvent.click(await screen.findByRole('button', { name: 'Fetch from Truelancer' }));
+
+  const successMessages = await screen.findAllByText(/Truelancer discovery finished:/i);
+  expect(successMessages[0]).toHaveTextContent(/3 eligible/i);
+  expect(successMessages[0]).toHaveTextContent(/3 existing evaluations preserved/i);
+  const summary = screen.getAllByLabelText('Manual fetch summary').find((node) => (
+    within(node).queryByText('Automatic promotions')
+  ));
+  expect(summary).toBeDefined();
+  expect(within(summary).getByText('Automatic promotions')).toBeInTheDocument();
+  expect(within(summary).getByText('Evaluations saved')).toBeInTheDocument();
+  expect(within(summary).getByText('Existing evaluations preserved')).toBeInTheDocument();
+  expect(within(summary).getByText('Qualification write failures')).toBeInTheDocument();
+  await waitFor(() => expect(fetchSpy.mock.calls.some(([url]) => String(url).includes('/analytics/dashboard'))).toBe(true));
+  await settleAsyncAppUpdates();
+});
+
+test('distinguishes a partial run warning from listing persistence failures', async () => {
+  renderAuthenticatedAppWithFetch((url, options = {}) => {
+    const path = String(url);
+    if (path.includes('/auth/me')) return Promise.resolve(jsonResponse(mockUser));
+    if (path.includes('/platforms/capabilities')) return Promise.resolve(jsonResponse({
+      total_platforms: 1,
+      capabilities_evaluated: ['discover_opportunities'],
+      platforms: [{
+        platform_key: 'truelancer', display_name: 'Truelancer', base_url: 'https://www.truelancer.com',
+        integration_status: 'connected', capabilities: { discover_opportunities: 'authorized_provider' },
+        compliance: { allows_automated_discovery: true }, automated_discovery_available: true,
+        automated_discovery_max_pages: 3, automated_discovery_requires_admin: true,
+        automated_discovery_reason: null,
+      }],
+    }));
+    if (path.includes('/platforms/truelancer/discover') && options.method === 'POST') {
+      return Promise.resolve(jsonResponse({
+        run_status: 'partial_success', records_examined: 2, records_extracted: 2,
+        records_persistence_succeeded: 2, records_persistence_failed: 0,
+        records_matching_filters: 2, records_skipped_duplicate_in_batch: 0,
+        records_eligibility_eligible: 0, records_eligibility_pending: 2,
+        records_eligibility_ineligible: 0, records_qualification_approved: 0,
+        records_qualification_pending: 2, records_qualification_rejected: 0,
+        records_automatically_promoted: 0, records_qualification_persisted: 0,
+        records_qualification_existing_preserved: 0,
+        records_qualification_persistence_failed: 0,
+        automatic_qualification_available: false,
+        automatic_qualification_unavailable_reason: 'Synthetic disabled-gate test.',
+        warnings: ['Synthetic outcome ledger warning.'],
+      }));
+    }
+    if (path.includes('/analytics/dashboard')) return Promise.resolve(jsonResponse(mockAnalytics));
+    return Promise.resolve(emptyWorkspaceResponse(url));
+  });
+
+  await navigateToProjectPage('Sources & keywords');
+  fireEvent.click(await screen.findByRole('button', { name: 'Fetch from Truelancer' }));
+
+  const alert = await screen.findByRole('alert');
+  expect(alert).toHaveTextContent(/finished with partial_success status/i);
+  expect(alert).toHaveTextContent(/No listing persistence failures were reported/i);
+  expect(alert).toHaveTextContent(/1 additional run warning needs review/i);
+  expect(alert).not.toHaveTextContent(/0 persistence failures were reported/i);
   await settleAsyncAppUpdates();
 });
 
@@ -1055,10 +1200,10 @@ test('Qualified Leads and Assignments read the current organization-scoped API c
   });
 
   await navigateToProjectPage('Qualified leads');
-  expect(await screen.findByText('No opportunities match this qualification filter.')).toBeInTheDocument();
+  expect(await screen.findByText('No approved opportunities are available yet.')).toBeInTheDocument();
 
   await navigateToProjectPage('Assignments');
-  expect(await screen.findByText('No approved opportunities are available for assignment.')).toBeInTheDocument();
+  expect(await screen.findByText('No approved opportunities are ready for assignment.')).toBeInTheDocument();
 });
 
 test('qualified opportunity search errors are visible and refresh retries the persistent endpoint', async () => {

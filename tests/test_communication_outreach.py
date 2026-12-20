@@ -18,6 +18,7 @@ from src.business_ops.communication_service import (
     CommunicationService,
     ContactOptedOutError,
     DailyLimitExceededError,
+    DeliveryProviderError,
     DuplicateContactError,
     DuplicateOutreachError,
     InvalidCommunicationRequestError,
@@ -44,6 +45,7 @@ from src.business_ops.models import (
     ConversationRecord,
     ConversationStatus,
     DeliveryStatus,
+    DeliveryResult,
     InboundReplyRequest,
     MessageDirection,
     MessageTemplateCreate,
@@ -560,6 +562,79 @@ def test_unrecognized_email_adapter_is_never_called():
     assert "dispatch is disabled" in (result.message.manual_action_reason or "")
 
 
+def test_external_delivery_requires_explicit_gate_and_idempotent_provider_contract():
+    assign_svc, _, comm_svc, _, _, _, _, _, _ = build_comm_harness()
+    assign_svc.manual_assign("proj-1", "emp-1")
+    comm_svc.update_automation_settings(AutomationSettingsUpdate(
+        communication_mode=CommunicationMode.AUTOMATIC,
+        automatic_sending_enabled=True,
+    ))
+    contact = comm_svc.create_contact(ContactCreate(
+        project_id="proj-1", name="Synthetic Contact", email="client@example.test", is_verified=True,
+    ))
+
+    class AuthorizedSyntheticAdapter:
+        supports_idempotency = True
+
+        def __init__(self):
+            self.calls = []
+
+        def send(self, **kwargs):
+            self.calls.append(kwargs)
+            return DeliveryResult(
+                delivered=True, delivery_status=DeliveryStatus.SENT,
+                external_message_id="synthetic-provider-message",
+                detail="Synthetic provider result", is_dry_run=False,
+            )
+
+    adapter = AuthorizedSyntheticAdapter()
+    comm_svc.delivery_adapters[CommunicationChannel.EMAIL] = adapter
+    payload = OutreachRequest(
+        contact_id=contact.id, channel=CommunicationChannel.EMAIL,
+        body="Synthetic approved message.", idempotency_key="synthetic-send-once",
+    )
+
+    # Explicitly enabled only in this synthetic test, an adapter must declare
+    # idempotency support and receives the durable key for retry safety.
+    assert comm_svc.external_dispatch_enabled is False
+    comm_svc.external_dispatch_enabled = True
+    sent = comm_svc.trigger_outreach("proj-1", payload)
+    assert sent.message.delivery_status == DeliveryStatus.SENT
+    assert sent.message.sent_at is not None
+    assert adapter.calls[0]["metadata"]["idempotency_key"] == "synthetic-send-once"
+    replay = comm_svc.trigger_outreach("proj-1", payload)
+    assert replay.idempotent_replay is True
+    assert len(adapter.calls) == 1
+
+
+def test_enabled_delivery_adapter_failure_is_sanitized_and_not_reported_as_sent():
+    assign_svc, _, comm_svc, _, _, _, _, _, _ = build_comm_harness()
+    assign_svc.manual_assign("proj-1", "emp-1")
+    comm_svc.update_automation_settings(AutomationSettingsUpdate(
+        communication_mode=CommunicationMode.AUTOMATIC,
+        automatic_sending_enabled=True,
+    ))
+    contact = comm_svc.create_contact(ContactCreate(
+        project_id="proj-1", name="Synthetic Contact", email="client@example.test", is_verified=True,
+    ))
+
+    class FailingSyntheticAdapter:
+        supports_idempotency = True
+
+        def send(self, **_kwargs):
+            raise RuntimeError("private-provider-token")
+
+    comm_svc.external_dispatch_enabled = True
+    comm_svc.delivery_adapters[CommunicationChannel.EMAIL] = FailingSyntheticAdapter()
+    with pytest.raises(DeliveryProviderError) as error:
+        comm_svc.trigger_outreach("proj-1", OutreachRequest(
+            contact_id=contact.id, channel=CommunicationChannel.EMAIL,
+            body="Synthetic message", idempotency_key="synthetic-send-error",
+        ))
+    assert "private-provider-token" not in str(error.value)
+    assert "did not confirm" in str(error.value)
+
+
 def test_conversations_and_idempotency_are_separated_by_channel():
     assign_svc, _, comm_svc, repo, _, _, _, _, _ = build_comm_harness()
     assign_svc.manual_assign("proj-1", "emp-1")
@@ -937,6 +1012,32 @@ def test_opt_out_and_inbound_reply_recording_and_assignment_requirement():
                 body="Should never be sent after opt-out",
             ),
         )
+
+
+def test_recorded_inbound_reply_is_idempotent_and_rejects_changed_payload():
+    assign_svc, _, comm_svc, comm_repo, _, _, _, _, _ = build_comm_harness()
+    assign_svc.manual_assign("proj-1", "emp-1")
+    contact = comm_svc.create_contact(ContactCreate(
+        project_id="proj-1", name="Synthetic contact", email="reply-test@example.test", is_verified=True,
+    ))
+    initial = comm_svc.trigger_outreach("proj-1", OutreachRequest(
+        contact_id=contact.id, channel=CommunicationChannel.MANUAL,
+        body="Synthetic draft; not dispatched.", mark_manual_sent=False,
+    ))
+    payload = InboundReplyRequest(body="Please share the overview.", idempotency_key="reply-agent-test-001")
+
+    first = comm_svc.record_inbound_reply(initial.conversation.id, payload)
+    replay = comm_svc.record_inbound_reply(initial.conversation.id, payload)
+    assert first.idempotent_replay is False
+    assert replay.idempotent_replay is True
+    assert replay.message.id == first.message.id
+    messages = comm_repo.list_messages(initial.conversation.id)
+    assert sum(message.direction == MessageDirection.INBOUND for message in messages) == 1
+
+    with pytest.raises(InvalidCommunicationRequestError, match="already used for different content"):
+        comm_svc.record_inbound_reply(initial.conversation.id, InboundReplyRequest(
+            body="Changed reply content.", idempotency_key="reply-agent-test-001",
+        ))
 
 
 def test_disallowed_channel_is_blocked():

@@ -105,6 +105,22 @@ class PersistentFollowUpRPCAdapter:
             "p_failure": failure,
         })
 
+    def update_follow_up_task(
+        self, *, context: TrustedBusinessContext, follow_up_id: str,
+        expected_updated_at: str, due_at: Optional[str], data_patch: Mapping[str, Any],
+        idempotency_key: str,
+    ) -> dict[str, Any]:
+        verified = self._context(context)
+        return self._call("update_business_follow_up_task", {
+            "p_organization_id": verified.organization_id,
+            "p_actor_id": verified.user_id,
+            "p_follow_up_id": follow_up_id,
+            "p_expected_updated_at": expected_updated_at,
+            "p_due_at": due_at,
+            "p_data_patch": dict(data_patch),
+            "p_idempotency_key": idempotency_key,
+        })
+
     def create_reminder(
         self,
         *,
@@ -136,6 +152,19 @@ class PersistentFollowUpRPCAdapter:
             "p_organization_id": verified.organization_id,
             "p_actor_id": verified.user_id,
             "p_reminder_id": reminder_id,
+            "p_idempotency_key": idempotency_key,
+        })
+
+    def resolve_reminder(
+        self, *, context: TrustedBusinessContext, reminder_id: str,
+        resolution: str, idempotency_key: str,
+    ) -> dict[str, Any]:
+        verified = self._context(context)
+        return self._call("resolve_business_reminder", {
+            "p_organization_id": verified.organization_id,
+            "p_actor_id": verified.user_id,
+            "p_reminder_id": reminder_id,
+            "p_resolution": resolution,
             "p_idempotency_key": idempotency_key,
         })
 

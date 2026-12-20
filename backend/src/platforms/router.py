@@ -11,7 +11,6 @@ import hashlib
 import csv
 import io
 import os
-import threading
 import uuid
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Literal
@@ -19,6 +18,7 @@ from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, ConfigDict, Field
 
 try:
     from backend.auth import CurrentUser, require_authenticated
@@ -55,6 +55,11 @@ from .qualification import (
 )
 from .qualification_semantics import suggest_services_with_provider
 from .relevance import evaluate_company_relevance
+from .discovery_filters import listing_is_closed_or_expired, matches_discovery_filters
+from .discovery_config import (
+    AUTOMATED_DISCOVERY_LOCK,
+    truelancer_discovery_readiness,
+)
 from ..truelancer_parser import canonicalize_url as canonicalize_truelancer_listing_url
 from .registry import (
     PlatformRegistry,
@@ -65,7 +70,7 @@ from .repository import PlatformIdempotencyConflict, PlatformRepository, Platfor
 
 _default_registry: PlatformRegistry = build_default_platform_registry()
 _platform_client = None
-_automated_discovery_lock = threading.Lock()
+_automated_discovery_lock = AUTOMATED_DISCOVERY_LOCK
 
 
 def configure_platform_client(client) -> None:
@@ -153,6 +158,28 @@ def _record_discovery_run_outcome(
         return "unavailable"
 
 
+def _record_agent_discovery_event(
+    repository: TrustedSupabaseOpportunityRepository,
+    *,
+    current_user: CurrentUser,
+    run_id: str,
+    succeeded: bool,
+) -> str:
+    """Record a discovery lifecycle event only when its outbox migration is enabled.
+
+    The candidate/hosted outbox deployment has its own explicit gate. The event
+    contains only the run reference; it never carries listing content.
+    """
+    if os.getenv("AGENT_AUTOMATION_EVENT_LEDGER_ENABLED", "false").strip().lower() != "true":
+        return "disabled"
+    try:
+        repository.record_automation_discovery_outcome(run_id=run_id, succeeded=succeeded)
+        return "recorded"
+    except Exception:
+        # Do not leak database/provider details to an API response.
+        return "unavailable"
+
+
 def get_platform_opportunity_repository(
     current_user: CurrentUser = Depends(require_authenticated),
 ) -> TrustedSupabaseOpportunityRepository:
@@ -201,6 +228,14 @@ def _require_platform_admin(current_user: CurrentUser) -> tuple[str, str]:
     return organization_id, current_user.id
 
 
+def _platform_discovery_availability(profile) -> dict[str, object]:
+    """Expose non-secret server-side readiness for the discovery UI."""
+    return truelancer_discovery_readiness(
+        platform_key=profile.platform_key,
+        policy_allows=profile.compliance.allows_automated_discovery,
+    )
+
+
 def _validate_idempotency_key(value: str | None) -> None:
     if value is not None and (
         not value.strip()
@@ -217,6 +252,58 @@ def _platform_data_unavailable() -> HTTPException:
         status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
         detail="Platform data is unavailable.",
     )
+
+
+def _initial_qualification_gate() -> tuple[bool, str | None]:
+    """Fail closed unless all reviewed persistence/promotion gates are on."""
+    required = (
+        "AUTOMATIC_INITIAL_QUALIFICATION_ENABLED",
+        "INTAKE_PROMOTION_ENABLED",
+        "QUALIFICATION_ATOMIC_RPC_ENABLED",
+    )
+    missing = [name for name in required if os.getenv(name, "false").strip().lower() != "true"]
+    if missing:
+        return False, "Automatic promotion and qualification are disabled by server configuration."
+    return True, None
+
+
+def _read_active_qualification_config(repository):
+    """Read the authenticated tenant's rubric; never supply production defaults."""
+    try:
+        config = repository.get_qualification_config()
+    except Exception:
+        return None, "The organization qualification configuration could not be read."
+    try:
+        return validate_qualification_config(config), None
+    except QualificationConfigurationError as exc:
+        return config, str(exc)
+
+
+def _automatic_qualification_idempotency_key(organization_id: str, association_id: str, version: int) -> str:
+    material = "\n".join(("automatic-initial-qualification-v1", organization_id, association_id, str(version)))
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
+def _attach_preliminary_ranks(rows: list[dict]) -> None:
+    """Rank incomplete eligible evaluations by evidence-backed score floor."""
+    candidates = []
+    for row in rows:
+        evaluation = row.get("qualification_evaluation")
+        screening = evaluation.get("evidence_context", {}).get("preliminary_screening") if isinstance(evaluation, dict) else None
+        if (row.get("eligibility_status") == "eligible"
+                and row.get("qualification_status") == "pending"
+                and isinstance(screening, dict)
+                and isinstance(screening.get("minimum_possible_score"), (int, float))):
+            candidates.append((
+                row,
+                float(screening["minimum_possible_score"]),
+                float(screening.get("known_weight_percent") or 0),
+                float(screening.get("maximum_possible_score") or 0),
+            ))
+    candidates.sort(key=lambda value: (value[1], value[2], value[3], str(value[0].get("manual_intake_id", ""))), reverse=True)
+    for rank, (row, _floor, _known_weight, _ceiling) in enumerate(candidates, start=1):
+        row["preliminary_rank"] = rank
+        row["preliminary_rank_basis"] = "known-evidence score floor; not a final qualification score"
 
 
 def _require_platform_outcome_ledger() -> None:
@@ -546,10 +633,15 @@ def list_platform_capabilities(
     else:
         profiles = registry.list_profiles()
 
+    platforms = []
+    for profile in profiles:
+        row = profile.to_dict()
+        row.update(_platform_discovery_availability(profile))
+        platforms.append(row)
     return {
         "capabilities_evaluated": list(CAPABILITY_NAMES),
         "total_platforms": len(profiles),
-        "platforms": [profile.to_dict() for profile in profiles],
+        "platforms": platforms,
         "outcome_reporting_available": (
             os.getenv("PLATFORM_OUTCOME_LEDGER_ENABLED", "false").strip().lower() == "true"
         ),
@@ -570,7 +662,10 @@ def get_platform_capability_profile(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Platform is not available.",
         )
-    return adapter.profile.to_dict()
+    profile = adapter.profile
+    result = profile.to_dict()
+    result.update(_platform_discovery_availability(profile))
+    return result
 
 
 @router.get("/performance")
@@ -715,19 +810,102 @@ def list_private_opportunity_intakes(
         raise HTTPException(status_code=403, detail="Platform access is not authorized.") from exc
     except OpportunityRepositoryError as exc:
         raise _platform_data_unavailable() from exc
+    qualification_config, configuration_issue = _read_active_qualification_config(opportunity_repository)
     hydrated_items = []
     for row in items:
         payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
         relevance = evaluate_company_relevance(payload)
+        if canonicalize_truelancer_listing_url(str(payload.get("original_url") or "")):
+            evaluation = evaluate_opportunity(payload, qualification_config)
+            eligibility_status = evaluation["eligibility"]["status"]
+            qualification_status = evaluation["qualification"]["status"]
+            qualification_score = evaluation["qualification"]["score"]
+            qualification_priority = evaluation["qualification"]["priority"]
+        else:
+            evaluation = None
+            eligibility_status = "not_evaluated"
+            qualification_status = "not_evaluated"
+            qualification_score = None
+            qualification_priority = None
         hydrated_items.append({
             **row,
             "company_relevance": relevance,
-            "eligibility_status": "not_evaluated",
-            "qualification_status": "not_evaluated",
+            "eligibility_status": eligibility_status,
+            "qualification_status": qualification_status,
+            "qualification_score": qualification_score,
+            "qualification_priority": qualification_priority,
+            "qualification_evaluation": evaluation,
+            # This endpoint dynamically screens pending private intake against
+            # the current rubric. It does not write a qualification decision.
+            "qualification_persistence_status": (
+                "screened_not_persisted" if evaluation is not None else "not_evaluated"
+            ),
+            "qualification_configuration_issue": configuration_issue,
+            "promotion_available": (
+                current_user.role == "admin"
+                and os.getenv(
+                    "INTAKE_PROMOTION_ENABLED", "false"
+                ).strip().lower() == "true"
+                and payload.get("source_key") == "truelancer"
+                and payload.get("discovery_mode") == "automated"
+                and payload.get("discovery_provider") == "scraperapi"
+            ),
             "is_private_intake": True,
             "is_assignable": False,
         })
+    _attach_preliminary_ranks(hydrated_items)
     return {"items": hydrated_items, "review_status": "pending_review"}
+
+
+class IntakePromotionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    idempotency_key: str = Field(min_length=8, max_length=128)
+
+
+@router.post("/intakes/{intake_id}/promote")
+def promote_discovered_intake(
+    intake_id: str,
+    payload: IntakePromotionRequest,
+    current_user: CurrentUser = Depends(require_authenticated),
+    opportunity_repository: TrustedSupabaseOpportunityRepository = Depends(
+        get_platform_opportunity_repository
+    ),
+):
+    _require_platform_admin(current_user)
+
+    if os.getenv("INTAKE_PROMOTION_ENABLED", "false").strip().lower() != "true":
+        raise HTTPException(
+            status_code=503,
+            detail="Intake promotion is not enabled."
+        )
+
+    _validate_idempotency_key(payload.idempotency_key)
+
+    try:
+        result = opportunity_repository.promote_automated_truelancer_intake(
+            intake_id=intake_id,
+            idempotency_key=payload.idempotency_key,
+        )
+    except PermissionError as exc:
+        raise HTTPException(
+            status_code=403,
+            detail="Platform access is not authorized."
+        ) from exc
+    except OpportunityConflictError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail="Conflicting promotion request."
+        ) from exc
+    except (ValueError, OpportunityRepositoryError) as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Promotion could not be confirmed."
+        ) from exc
+
+    return {
+        "association": result,
+        "review_status": "linked_to_canonical_project",
+    }
 
 
 @router.post("/intakes/{intake_id}/link")
@@ -787,7 +965,12 @@ def get_qualification_configuration(
     """Return only the active organization's qualification configuration."""
     _require_platform_admin(current_user)
     try:
-        return {"configuration": opportunity_repository.get_qualification_config()}
+        return {
+            "configuration": opportunity_repository.get_qualification_config(),
+            "configuration_write_available": (
+                os.getenv("QUALIFICATION_ATOMIC_RPC_ENABLED", "false").strip().lower() == "true"
+            ),
+        }
     except OpportunityRepositoryError as exc:
         raise _platform_data_unavailable() from exc
 
@@ -1005,18 +1188,27 @@ def discover_platform_opportunities(
     ),
     ledger_repository: PlatformRepository | None = Depends(get_platform_outcome_repository),
 ):
-    """Run one bounded, explicitly configured source and queue private intake.
+    """Run bounded discovery, persist private intake, then process qualified items.
 
-    Truelancer requires ScraperAPI and its separate feature gate. Its gate
-    remains false until target-platform permission is confirmed. No direct HTTP fallback,
-    canonical publication, qualification, assignment, or scheduler is invoked.
+    Truelancer public discovery is owner-authorized and requires ScraperAPI,
+    plus its explicit server feature gate. No direct HTTP fallback,
+    or canonical publication is used. After each successful intake write, the
+    active organization rubric screens the listing. Eligible records matching
+    requested filters are promoted and receive an atomic initial evaluation;
+    incomplete or ineligible records remain private. Assignment, outreach,
+    and scheduled execution are not performed by this endpoint.
     """
     _require_platform_admin(current_user)
     if platform_key == "truelancer":
-        if os.getenv("TRUELANCER_AUTOMATED_DISCOVERY_ENABLED", "false").strip().lower() != "true":
-            raise HTTPException(status_code=503, detail="Truelancer automated discovery remains disabled because target-platform permission is unconfirmed.")
-        if os.getenv("SCRAPING_PROVIDER", "").strip().lower() != "scraperapi" or not os.getenv("SCRAPER_API_KEY"):
-            raise HTTPException(status_code=503, detail="Truelancer discovery requires the configured ScraperAPI provider.")
+        readiness = truelancer_discovery_readiness(platform_key=platform_key)
+        if not readiness["automated_discovery_available"]:
+            raise HTTPException(status_code=503, detail=readiness["automated_discovery_reason"])
+        max_pages = int(readiness["automated_discovery_max_pages"])
+        if payload.max_pages > max_pages:
+            raise HTTPException(
+                status_code=422,
+                detail=f"This server permits at most {max_pages} Truelancer page(s) per run.",
+            )
     elif platform_key == "himalayas":
         if os.getenv("HIMALAYAS_AUTOMATED_DISCOVERY_ENABLED", "false").strip().lower() != "true":
             raise HTTPException(status_code=503, detail="Himalayas automated discovery remains disabled by configuration.")
@@ -1058,9 +1250,15 @@ def discover_platform_opportunities(
                 run_id=run_id,
                 succeeded=False,
             )
+            automation_event_status = _record_agent_discovery_event(
+                opportunity_repository, current_user=current_user,
+                run_id=run_id, succeeded=False,
+            )
             detail = "The approved discovery provider is unavailable."
             if ledger_status == "unavailable":
                 detail = "The approved discovery provider is unavailable and its run status could not be recorded."
+            if automation_event_status == "unavailable":
+                detail = "The approved discovery provider is unavailable and its automation event could not be recorded."
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail=detail,
@@ -1090,10 +1288,38 @@ def discover_platform_opportunities(
         )
         queued_ids: list[str] = []
         queued_records: list[dict[str, Any]] = []
+        persisted_projects = []
         persistence_failures = 0
         existing_before_run = 0
         existing_checks_unavailable = 0
         relevance_counts = {"relevant": 0, "irrelevant": 0, "pending": 0}
+        eligibility_counts = {"eligible": 0, "ineligible": 0, "pending": 0}
+        qualification_counts = {"approved": 0, "rejected": 0, "pending": 0}
+        qualification_persisted = 0
+        qualification_preserved = 0
+        qualification_persistence_failures = 0
+        promoted_count = 0
+        qualification_warnings: list[str] = []
+        qualification_config = None
+        valid_qualification_config = None
+        automatic_gate_enabled = False
+        automatic_gate_reason = None
+        if platform_key == "truelancer":
+            qualification_config, qualification_config_issue = _read_active_qualification_config(
+                opportunity_repository
+            )
+            try:
+                valid_qualification_config = validate_qualification_config(qualification_config)
+            except QualificationConfigurationError:
+                valid_qualification_config = None
+            configured_gate, automatic_gate_reason = _initial_qualification_gate()
+            automatic_gate_enabled = configured_gate and valid_qualification_config is not None
+            if configured_gate and valid_qualification_config is None:
+                automatic_gate_reason = qualification_config_issue or "An enabled organization qualification configuration is required."
+            if qualification_config_issue and valid_qualification_config is None:
+                qualification_warnings.append("The active organization rubric is unavailable or invalid; listings will remain pending review.")
+            elif not configured_gate:
+                qualification_warnings.append("Listings will be screened, but automatic promotion and persisted qualification are disabled by server configuration.")
         existence_check = getattr(opportunity_repository, "automated_intake_exists", None)
         for project in valid_projects:
             try:
@@ -1108,8 +1334,70 @@ def discover_platform_opportunities(
                 )
                 intake_id = str(stored["id"])
                 queued_ids.append(intake_id)
+                persisted_projects.append(project)
                 relevance = evaluate_company_relevance(project)
                 relevance_counts[relevance["status"]] += 1
+                decision = evaluate_opportunity(project.to_dict(), qualification_config)
+                eligibility_status = decision["eligibility"]["status"]
+                qualification_status = decision["qualification"]["status"]
+                eligibility_counts[eligibility_status] += 1
+                qualification_counts[qualification_status] += 1
+                filter_match = (
+                    not listing_is_closed_or_expired(project)
+                    and matches_discovery_filters(
+                        project,
+                        project_category=payload.project_category,
+                        technology=payload.technology,
+                        minimum_budget=payload.minimum_budget,
+                        minimum_budget_inclusive=payload.minimum_budget_inclusive,
+                        maximum_budget=payload.maximum_budget,
+                        maximum_budget_inclusive=payload.maximum_budget_inclusive,
+                        budget_currency=payload.budget_currency,
+                    )
+                )
+                evaluation_persistence = "screened_not_persisted"
+                linked_association_id = None
+                if (platform_key == "truelancer" and automatic_gate_enabled
+                        and eligibility_status == "eligible" and filter_match):
+                    try:
+                        promotion = opportunity_repository.promote_automated_truelancer_intake(
+                            intake_id=intake_id,
+                            idempotency_key=f"automatic-initial-promotion:{intake_id}",
+                        )
+                        linked_association_id = str(promotion.get("id") or "")
+                        if (not linked_association_id
+                                or promotion.get("organization_id") != current_user.organization_id):
+                            raise OpportunityRepositoryError("Promotion returned an invalid tenant-scoped association.")
+                        promoted_count += 1
+                        result_row = opportunity_repository.record_initial_qualification_evaluation(
+                            association_id=linked_association_id,
+                            expected_config_version=int(valid_qualification_config["version"]),
+                            eligibility_status=eligibility_status,
+                            score=decision["qualification"]["score"],
+                            decision=decision,
+                            idempotency_key=_automatic_qualification_idempotency_key(
+                                current_user.organization_id,
+                                linked_association_id,
+                                int(valid_qualification_config["version"]),
+                            ),
+                        )
+                        if result_row.get("evaluation_applied") is True:
+                            qualification_persisted += 1
+                            evaluation_persistence = "saved"
+                        else:
+                            qualification_preserved += 1
+                            evaluation_persistence = "existing_evaluation_preserved"
+                    except OpportunityConflictError:
+                        qualification_persistence_failures += 1
+                        evaluation_persistence = "configuration_or_idempotency_conflict"
+                        qualification_warnings.append("An eligible listing was linked, but its initial qualification write conflicted; retry after reviewing the current record.")
+                    except (OpportunityRepositoryError, PermissionError, ValueError, KeyError, TypeError, AttributeError):
+                        qualification_persistence_failures += 1
+                        evaluation_persistence = "persistence_unavailable"
+                        qualification_warnings.append("An eligible listing could not complete automatic linking or qualification; its private intake remains available for safe retry.")
+                elif eligibility_status == "eligible" and not filter_match:
+                    evaluation_persistence = "outside_requested_filters"
+
                 queued_records.append({
                     "manual_intake_id": intake_id,
                     "title": project.title,
@@ -1118,12 +1406,26 @@ def discover_platform_opportunities(
                     "application_link": project.original_url,
                     "classification_confidence": project.confidence_score,
                     "company_relevance": relevance["status"],
-                    "eligibility_status": "not_evaluated",
-                    "qualification_status": "not_evaluated",
-                    "is_assignable": False,
+                    "eligibility_status": eligibility_status,
+                    "qualification_status": qualification_status,
+                    "qualification_score": decision["qualification"]["score"],
+                    "qualification_priority": decision["qualification"]["priority"],
+                    "qualification_evaluation": decision,
+                    "qualification_persistence_status": evaluation_persistence,
+                    "association_id": linked_association_id,
+                    "preliminary_ranking": decision.get("evidence_context", {}).get("preliminary_screening"),
+                    "preliminary_priority_bands": decision["qualification"].get("preliminary_priority_bands", []),
+                    "missing_evidence": decision["qualification"].get("missing_evidence", []),
+                    "matches_requested_filters": filter_match,
+                    "is_assignable": bool(
+                        evaluation_persistence == "saved"
+                        and qualification_status == "approved"
+                    ),
                 })
             except (OpportunityRepositoryError, PermissionError, ValueError, KeyError):
                 persistence_failures += 1
+
+        _attach_preliminary_ranks(queued_records)
 
         if persistence_failures and not queued_ids:
             ledger_status = _record_discovery_run_outcome(
@@ -1133,9 +1435,15 @@ def discover_platform_opportunities(
                 run_id=run_id,
                 succeeded=False,
             )
+            automation_event_status = _record_agent_discovery_event(
+                opportunity_repository, current_user=current_user,
+                run_id=run_id, succeeded=False,
+            )
             detail = "Organization-scoped discovery persistence is unavailable."
             if ledger_status == "unavailable":
                 detail = "Organization-scoped discovery persistence is unavailable and its run status could not be recorded."
+            if automation_event_status == "unavailable":
+                detail = "Organization-scoped discovery persistence is unavailable and its automation event could not be recorded."
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail=detail,
@@ -1146,7 +1454,7 @@ def discover_platform_opportunities(
             len(valid_projects) + skipped_invalid_record
             + result.skipped_duplicate_in_batch + missing_url_count + invalid_url_count
         )
-        warnings = list(result.warnings)
+        warnings = list(result.warnings) + qualification_warnings
         if persistence_failures:
             warnings.append("One or more valid listings could not be persisted; retrying is idempotent.")
         if missing_url_count or invalid_url_count:
@@ -1166,8 +1474,15 @@ def discover_platform_opportunities(
             run_id=run_id,
             succeeded=run_status == "success",
         )
+        automation_event_status = _record_agent_discovery_event(
+            opportunity_repository, current_user=current_user,
+            run_id=run_id, succeeded=run_status == "success",
+        )
         if ledger_status == "unavailable":
             warnings.append("Discovery results were persisted, but the platform run outcome could not be recorded.")
+            run_status = "partial_success"
+        if automation_event_status == "unavailable":
+            warnings.append("Discovery results were persisted, but the automation event could not be recorded.")
             run_status = "partial_success"
 
         return {
@@ -1185,9 +1500,46 @@ def discover_platform_opportunities(
             "records_relevant": relevance_counts["relevant"],
             "records_irrelevant": relevance_counts["irrelevant"],
             "records_relevance_pending": relevance_counts["pending"],
+            "records_expired_or_closed": sum(listing_is_closed_or_expired(project) for project in valid_projects),
             "records_existing_before_run": existing_before_run,
             "records_existing_count_available": existence_check is not None and existing_checks_unavailable == 0,
             "records_persistence_succeeded": len(queued_ids),
+            "records_screened": sum(eligibility_counts.values()),
+            "records_eligibility_eligible": eligibility_counts["eligible"],
+            "records_eligibility_ineligible": eligibility_counts["ineligible"],
+            "records_eligibility_pending": eligibility_counts["pending"],
+            "records_qualification_approved": qualification_counts["approved"],
+            "records_qualification_rejected": qualification_counts["rejected"],
+            "records_qualification_pending": qualification_counts["pending"],
+            "records_qualification_persisted": qualification_persisted,
+            "records_qualification_existing_preserved": qualification_preserved,
+            "records_qualification_persistence_failed": qualification_persistence_failures,
+            "records_automatically_promoted": promoted_count,
+            "automatic_qualification_available": automatic_gate_enabled,
+            "automatic_qualification_unavailable_reason": automatic_gate_reason,
+            "records_matching_filters": sum(
+                not listing_is_closed_or_expired(project)
+                and matches_discovery_filters(
+                    project,
+                    project_category=payload.project_category,
+                    technology=payload.technology,
+                    minimum_budget=payload.minimum_budget,
+                    minimum_budget_inclusive=payload.minimum_budget_inclusive,
+                    maximum_budget=payload.maximum_budget,
+                    maximum_budget_inclusive=payload.maximum_budget_inclusive,
+                    budget_currency=payload.budget_currency,
+                ) for project in persisted_projects
+            ),
+            "filters_applied_after_persistence": True,
+            "applied_filters": {
+                "technology": payload.technology,
+                "project_category": payload.project_category,
+                "minimum_budget": payload.minimum_budget,
+                "minimum_budget_inclusive": payload.minimum_budget_inclusive,
+                "maximum_budget": payload.maximum_budget,
+                "maximum_budget_inclusive": payload.maximum_budget_inclusive,
+                "budget_currency": payload.budget_currency.upper() if payload.budget_currency else None,
+            },
             "records_skipped_duplicate_existing": existing_before_run,
             "records_newly_persisted": None,
             "records_skipped_invalid": skipped_invalid_record + missing_url_count + invalid_url_count,
@@ -1198,8 +1550,12 @@ def discover_platform_opportunities(
             "records_persistence_failed": persistence_failures,
             "run_status": run_status,
             "outcome_ledger_status": ledger_status,
+            "automation_event_status": automation_event_status,
             "review_status": "pending_review",
-            "qualification_status": "not_run_until_canonical_review_and_configuration",
+            "qualification_status": (
+                "persisted" if qualification_persisted or qualification_preserved
+                else "screened_pending_persistence"
+            ),
             "manual_intake_ids": queued_ids,
             "queued_opportunities": queued_records,
             "warnings": warnings,

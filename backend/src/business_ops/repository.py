@@ -71,6 +71,8 @@ from .models import (
     CounterofferRecord,
     ProposalAuditRecord,
     ProposalStatus,
+    PricingApprovalStatus,
+    PricingType,
 )
 
 
@@ -756,6 +758,9 @@ class CommunicationRepositoryProtocol(Protocol):
     ) -> InternalReminderRecord:
         ...
 
+    def get_reminder(self, reminder_id: str) -> Optional[InternalReminderRecord]:
+        ...
+
     def list_reminders(
         self,
         *,
@@ -768,6 +773,12 @@ class CommunicationRepositoryProtocol(Protocol):
 
     def mark_reminder_read(
         self, reminder_id: str, responsible_user_id: str
+    ) -> Optional[InternalReminderRecord]:
+        ...
+
+    def resolve_reminder(
+        self, reminder_id: str, responsible_user_id: str, resolution: str,
+        idempotency_key: str,
     ) -> Optional[InternalReminderRecord]:
         ...
 
@@ -805,6 +816,7 @@ class InMemoryCommunicationRepository:
         self._follow_up_configs: Dict[str, FollowUpConfig] = {}
         self._reminders: Dict[str, InternalReminderRecord] = {}
         self._reminder_reads: set[tuple[str, str]] = set()
+        self._reminder_resolutions: Dict[tuple[str, str], str] = {}
         self._escalations: Dict[str, EscalationRecord] = {}
         self._deals: Dict[str, DealRecord] = {}
         self._deal_stage_history: Dict[str, List[DealStageHistoryEntry]] = {}
@@ -1238,6 +1250,11 @@ class InMemoryCommunicationRepository:
             self._reminders[stored.id] = stored
             return stored.model_copy(deep=True)
 
+    def get_reminder(self, reminder_id: str) -> Optional[InternalReminderRecord]:
+        with self._lock:
+            reminder = self._reminders.get(reminder_id)
+            return reminder.model_copy(deep=True) if reminder else None
+
     def list_reminders(
         self,
         *,
@@ -1271,7 +1288,11 @@ class InMemoryCommunicationRepository:
                         "is_read": bool(
                             responsible_user_id
                             and (r.id, responsible_user_id) in self._reminder_reads
-                        )
+                        ),
+                        "is_resolved": bool(responsible_user_id and
+                            (r.id, responsible_user_id) in self._reminder_resolutions),
+                        "resolution": (self._reminder_resolutions.get((r.id, responsible_user_id))
+                            if responsible_user_id else None),
                     },
                 )
                 for r in page
@@ -1291,6 +1312,31 @@ class InMemoryCommunicationRepository:
                 raise PermissionError("Reminder is outside the current user's scope.")
             self._reminder_reads.add((reminder_id, responsible_user_id))
             return reminder.model_copy(deep=True, update={"is_read": True})
+
+    def resolve_reminder(
+        self, reminder_id: str, responsible_user_id: str, resolution: str,
+        idempotency_key: str,
+    ) -> Optional[InternalReminderRecord]:
+        with self._lock:
+            reminder = self._reminders.get(reminder_id)
+            if reminder is None:
+                return None
+            if not responsible_user_id or reminder.responsible_user_id != responsible_user_id:
+                raise PermissionError("Reminder is outside the current user's scope.")
+            if not idempotency_key:
+                raise ValueError("A reminder resolution request identifier is required.")
+            key = (reminder_id, responsible_user_id)
+            existing = self._reminder_resolutions.get(key)
+            if existing is not None and existing != resolution:
+                raise RepositoryInvariantError("A resolved reminder cannot be changed by a retry.")
+            self._reminder_reads.add(key)
+            self._reminder_resolutions[key] = resolution
+            return reminder.model_copy(deep=True, update={
+                "is_read": True,
+                "is_resolved": True,
+                "resolved_at": reminder.resolved_at or datetime.now(timezone.utc),
+                "resolution": resolution,
+            })
 
     def create_escalation(self, escalation: EscalationRecord) -> EscalationRecord:
         with self._lock:
@@ -1568,6 +1614,27 @@ class InMemoryCommunicationRepository:
             self._proposals[stored.id] = stored
             return stored.model_copy(deep=True)
 
+    def revise_proposal(self, proposal: ProposalRecord, version: ProposalVersionRecord) -> ProposalRecord:
+        """Atomically persist an edited proposal and its immutable version."""
+        with self._lock:
+            current = self._proposals.get(proposal.id)
+            if current is None:
+                raise RepositoryInvariantError(f"Proposal '{proposal.id}' not found.")
+            if current.current_version != version.previous_version:
+                existing = next((row for row in self._proposal_versions.get(proposal.id, [])
+                                 if row.version == version.version), None)
+                if existing and existing.created_by == version.created_by and existing.snapshot == version.snapshot:
+                    return current.model_copy(deep=True)
+                raise RepositoryInvariantError("Proposal version changed; reload before revising it.")
+            rows = self._proposal_versions.setdefault(proposal.id, [])
+            if any(row.version == version.version for row in rows):
+                raise RepositoryInvariantError("Proposal version already exists with different content.")
+            stored = proposal.model_copy(deep=True)
+            rows.append(version.model_copy(deep=True))
+            rows.sort(key=lambda row: row.version)
+            self._proposals[stored.id] = stored
+            return stored.model_copy(deep=True)
+
     def list_proposals(self, deal_id: str) -> List[ProposalRecord]:
         with self._lock:
             rows = [
@@ -1597,13 +1664,32 @@ class InMemoryCommunicationRepository:
     def replace_pricing_lines(
         self, proposal_id: str, version: int, lines: List[PricingLineItemRecord]
     ) -> List[PricingLineItemRecord]:
+        proposal = self.get_proposal(proposal_id)
+        if proposal is None:
+            raise RepositoryInvariantError(f"Proposal '{proposal_id}' not found.")
+        return self.save_pricing_draft_atomic(
+            proposal_id, version, proposal.currency, proposal.pricing_type.value, lines
+        )
+
+    def save_pricing_draft_atomic(
+        self, proposal_id: str, version: int, currency: str, pricing_type: str,
+        lines: List[PricingLineItemRecord],
+    ) -> List[PricingLineItemRecord]:
         with self._lock:
-            if not lines:
-                self._pricing_lines[proposal_id] = []
-            else:
-                self._pricing_lines[proposal_id] = [
-                    line.model_copy(deep=True) for line in lines
-                ]
+            proposal = self._proposals.get(proposal_id)
+            if proposal is None:
+                raise RepositoryInvariantError(f"Proposal '{proposal_id}' not found.")
+            if proposal.current_version != version:
+                raise RepositoryInvariantError("Proposal version changed; reload before updating pricing.")
+            updated = proposal.model_copy(update={
+                "currency": currency.strip().upper(),
+                "pricing_type": PricingType(pricing_type),
+                "pricing_status": PricingApprovalStatus.NOT_SUBMITTED,
+                "updated_at": datetime.now(timezone.utc),
+            }, deep=True)
+            stored_lines = [line.model_copy(deep=True) for line in lines]
+            self._pricing_lines[proposal_id] = stored_lines
+            self._proposals[proposal_id] = updated
             return [line.model_copy(deep=True) for line in self._pricing_lines[proposal_id]]
 
     def list_pricing_lines(
@@ -2048,6 +2134,9 @@ class OrgScopedInMemoryCommunicationRepository:
     def create_reminder(self, reminder: InternalReminderRecord) -> InternalReminderRecord:
         return self._delegate.create_reminder(reminder)
 
+    def get_reminder(self, reminder_id: str) -> Optional[InternalReminderRecord]:
+        return self._delegate.get_reminder(reminder_id)
+
     def list_reminders(
         self,
         *,
@@ -2067,6 +2156,14 @@ class OrgScopedInMemoryCommunicationRepository:
         self, reminder_id: str, responsible_user_id: str
     ) -> Optional[InternalReminderRecord]:
         return self._delegate.mark_reminder_read(reminder_id, responsible_user_id)
+
+    def resolve_reminder(
+        self, reminder_id: str, responsible_user_id: str, resolution: str,
+        idempotency_key: str,
+    ) -> Optional[InternalReminderRecord]:
+        return self._delegate.resolve_reminder(
+            reminder_id, responsible_user_id, resolution, idempotency_key
+        )
 
     # --- Follow-up methods ---
 
@@ -2249,6 +2346,14 @@ class OrgScopedInMemoryCommunicationRepository:
         self, proposal_id: str, version: int, lines: List[PricingLineItemRecord]
     ) -> List[PricingLineItemRecord]:
         return self._delegate.replace_pricing_lines(proposal_id, version, lines)
+
+    def save_pricing_draft_atomic(
+        self, proposal_id: str, version: int, currency: str, pricing_type: str,
+        lines: List[PricingLineItemRecord],
+    ) -> List[PricingLineItemRecord]:
+        return self._delegate.save_pricing_draft_atomic(
+            proposal_id, version, currency, pricing_type, lines
+        )
 
     def list_pricing_lines(
         self, proposal_id: str, version: Optional[int] = None

@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { EmptyState, LoadingState, StatusBanner } from '../components/FeedbackStates';
+import ReadableRecord from '../components/ReadableRecord';
+import useBusinessDataRefresh from '../hooks/useBusinessDataRefresh';
 import KeyboardScrollableTable from '../components/KeyboardScrollableTable';
 import { expectArrayResponse } from '../services/responseValidation';
 import {
@@ -412,19 +414,25 @@ function DemoAssignmentsPage({
 function PersistentAssignmentsPage({ api, currentUser, canManage, onInspectProject }) {
   const [assignments, setAssignments] = useState([]);
   const [projects, setProjects] = useState([]);
+  const [workforce, setWorkforce] = useState([]);
+  const [workforceError, setWorkforceError] = useState('');
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState('');
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [assignees, setAssignees] = useState({});
   const [history, setHistory] = useState(null);
+  const [recommendations, setRecommendations] = useState({});
+  const [recommendationBusy, setRecommendationBusy] = useState('');
 
   const refresh = useCallback(async () => {
     setLoading(true); setError('');
     try {
-      const [assignmentResult, projectResult] = await Promise.all([
+      const canReadWorkforce = ['admin', 'team_manager'].includes(currentUser?.role);
+      const [assignmentResult, projectResult, workforceResult] = await Promise.all([
         api.get('/assignments?current_only=true&limit=200'),
         api.get('/projects/search?qualifying_status=approved&limit=100'),
+        canReadWorkforce ? api.get('/teams/workforce').catch(() => null) : Promise.resolve(null),
       ]);
       if (!Array.isArray(assignmentResult?.assignments)) {
         throw new Error('Unexpected response from /assignments: expected an assignments array.');
@@ -434,14 +442,33 @@ function PersistentAssignmentsPage({ api, currentUser, canManage, onInspectProje
       }
       setAssignments(assignmentResult.assignments);
       setProjects(projectResult);
+      if (!canReadWorkforce) {
+        setWorkforce([]);
+        setWorkforceError('Employee availability is not available for this role.');
+      } else if (Array.isArray(workforceResult)) {
+        setWorkforce(workforceResult);
+        setWorkforceError('');
+      } else {
+        setWorkforce([]);
+        setWorkforceError('The authorized employee roster is unavailable. Refresh before reassignment.');
+      }
     } catch (requestError) {
       setAssignments([]); setProjects([]);
       setError(requestError?.message || 'Persistent assignment data is unavailable.');
     } finally { setLoading(false); }
-  }, [api]);
+  }, [api, currentUser?.role]);
 
   useEffect(() => { refresh(); }, [refresh]);
+  useBusinessDataRefresh(refresh, ['assignments', 'team', 'projects', 'qualified', 'dashboard']);
   const assignmentByProject = useMemo(() => new Map(assignments.map((item) => [String(item.project_id), item])), [assignments]);
+  const workforceById = useMemo(() => new Map(workforce.map((employee) => [String(employee.user_id), employee])), [workforce]);
+  const eligibleForManualAssignment = workforce.filter((employee) => (
+    employee.availability === 'available'
+    && Number.isFinite(Number(employee.capacity))
+    && Number.isFinite(Number(employee.current_workload))
+    && Number(employee.capacity) > Number(employee.current_workload)
+    && employee.is_active !== false
+  ));
   const mutate = async (projectId, action, payload) => {
     setBusyId(projectId); setError(''); setNotice('');
     try {
@@ -455,33 +482,123 @@ function PersistentAssignmentsPage({ api, currentUser, canManage, onInspectProje
     } finally { setBusyId(''); }
   };
 
+  const loadRecommendations = async (project) => {
+    setRecommendationBusy(project.id); setError('');
+    try {
+      const result = await api.get(`/assignments/${encodeURIComponent(project.id)}/recommendations`);
+      setRecommendations((current) => ({ ...current, [project.id]: result }));
+    } catch (requestError) {
+      setError(requestError?.message || 'Employee recommendations are unavailable for this opportunity.');
+    } finally { setRecommendationBusy(''); }
+  };
+
   return <div className="page-stack" data-testid="persistent-assignments">
     <section className="panel">
       <div className="panel-header"><div><h2 className="panel-title">Opportunity Assignments</h2><p className="muted-text">Only commercially approved opportunities are eligible. Team availability and capacity are enforced by the assignment service.</p></div><button type="button" className="secondary-btn" onClick={refresh} disabled={loading || Boolean(busyId)}>Refresh</button></div>
       <StatusBanner type="error" message={error} /><StatusBanner type="success" message={notice} />
-      {loading ? <LoadingState message="Loading assignments and qualified opportunities..." /> : projects.length === 0 ? <EmptyState message="No approved opportunities are available for assignment." /> : <div className="business-record-list">
+      {loading ? <LoadingState message="Loading assignments and qualified opportunities..." /> : projects.length === 0 ? <div className="assignment-empty-state">
+        <EmptyState message="No approved opportunities are ready for assignment." />
+        <p className="muted-text">Review qualification decisions to see whether any opportunities are approved.</p>
+        <a className="secondary-btn" href="/projects/qualified">Review Qualified Leads</a>
+      </div> : <div className="business-record-list">
         {projects.map((project) => {
           const assignment = assignmentByProject.get(String(project.id));
           const assigned = Boolean(assignment?.assigned_to);
+          const owner = assignment?.assigned_to ? workforceById.get(String(assignment.assigned_to)) : null;
           const eligibleManager = ['admin', 'team_manager'].includes(currentUser?.role);
           return <article className="business-record" key={project.id}>
-            <div><strong>{project.title || 'Untitled opportunity'}</strong><p className="muted-text">{project.qualifying_status} · {project.qualification_score == null ? 'score unavailable' : `${project.qualification_score}/100`}</p><span>{assigned ? `Owner: ${assignment.assigned_to}` : assignment?.status === 'queued' ? 'In shared queue' : 'Unassigned'}</span></div>
+            <div><strong>{project.title || 'Untitled opportunity'}</strong><p className="muted-text">{project.qualifying_status} · {project.qualification_score == null ? 'score unavailable' : `${project.qualification_score}/100`}</p><span>{assigned ? `Owner: ${owner?.full_name || 'Assigned employee'}` : assignment?.status === 'queued' ? 'In shared queue' : 'Unassigned'}</span></div>
             <div className="business-module-actions">
               <button type="button" className="secondary-btn" onClick={() => onInspectProject?.(project)}>Details</button>
+              {eligibleManager && <button type="button" className="secondary-btn" disabled={recommendationBusy === project.id || Boolean(busyId)} onClick={() => loadRecommendations(project)}>
+                {recommendationBusy === project.id ? 'Checking fit…' : recommendations[project.id] ? 'Refresh recommendations' : 'Recommend employee'}
+              </button>}
               {eligibleManager && !assigned && <button type="button" className="primary-btn" disabled={Boolean(busyId)} onClick={() => mutate(project.id, `/assignments/auto-assign/${encodeURIComponent(project.id)}`, { reason: 'Automatic round-robin from assignment workspace' })}>{busyId === project.id ? 'Assigning…' : 'Auto-assign'}</button>}
+              {eligibleManager && !assigned && <>
+                <label className="sr-only" htmlFor={`new-assignee-${project.id}`}>Assign {project.title || 'opportunity'} to an available employee</label>
+                <select id={`new-assignee-${project.id}`} value={assignees[project.id] || ''} disabled={Boolean(busyId) || Boolean(workforceError) || eligibleForManualAssignment.length === 0} onChange={(event) => setAssignees((current) => ({ ...current, [project.id]: event.target.value }))}>
+                  <option value="">Choose an available employee</option>
+                  {eligibleForManualAssignment.map((employee) => <option key={employee.user_id} value={employee.user_id}>{employee.full_name || 'Employee'} · {employee.current_workload}/{employee.capacity} assigned</option>)}
+                </select>
+                <button type="button" className="secondary-btn" disabled={Boolean(busyId) || Boolean(workforceError) || !(assignees[project.id] || '').trim()} onClick={() => mutate(project.id, `/assignments/${encodeURIComponent(project.id)}/assign`, { assignee_id: assignees[project.id].trim(), reason: 'Authorized manual assignment from assignment workspace' })}>Assign selected</button>
+              </>}
               {isAdminRole(currentUser?.role) && assigned && <>
-                <label className="sr-only" htmlFor={`assignee-${project.id}`}>New responsible owner UUID</label><input id={`assignee-${project.id}`} placeholder="Member UUID" value={assignees[project.id] || ''} onChange={(event) => setAssignees((current) => ({ ...current, [project.id]: event.target.value }))} />
-                <button type="button" className="secondary-btn" disabled={Boolean(busyId) || !(assignees[project.id] || '').trim()} onClick={() => mutate(project.id, `/assignments/${encodeURIComponent(project.id)}/reassign`, { new_assignee_id: assignees[project.id].trim(), reason: 'Authorized Admin reassignment' })}>Reassign</button>
+                <label className="sr-only" htmlFor={`assignee-${project.id}`}>New responsible employee</label>
+                <select id={`assignee-${project.id}`} aria-label={`New responsible employee for ${project.title || 'opportunity'}`} value={assignees[project.id] || ''} disabled={Boolean(busyId) || Boolean(workforceError) || eligibleForManualAssignment.length === 0} onChange={(event) => setAssignees((current) => ({ ...current, [project.id]: event.target.value }))}>
+                  <option value="">Choose an available employee</option>
+                  {eligibleForManualAssignment.map((employee) => <option key={employee.user_id} value={employee.user_id}>{employee.full_name || 'Employee'} · {employee.current_workload}/{employee.capacity} assigned</option>)}
+                </select>
+                <button type="button" className="secondary-btn" disabled={Boolean(busyId) || Boolean(workforceError) || !(assignees[project.id] || '').trim()} onClick={() => mutate(project.id, `/assignments/${encodeURIComponent(project.id)}/reassign`, { new_assignee_id: assignees[project.id].trim(), reason: 'Authorized Admin reassignment' })}>Reassign</button>
+                {workforceError && <span className="muted-text" role="status">{workforceError}</span>}
+                {!workforceError && eligibleForManualAssignment.length === 0 && <span className="muted-text" role="status">No employee with verified availability and remaining capacity is available for reassignment.</span>}
               </>}
               {assignment && <button type="button" className="secondary-btn" onClick={async () => { try { setHistory(await api.get(`/assignments/${encodeURIComponent(project.id)}/history`)); } catch (e) { setError(e?.message || 'Assignment history unavailable.'); } }}>History</button>}
             </div>
+            {assignment?.assigned_to && eligibleManager && <AssignmentCollaborators
+              project={project}
+              assignment={assignment}
+              workforce={workforce}
+              busy={busyId === `collaborator:${project.id}`}
+              onChange={async (method, url, payload) => {
+                setBusyId(`collaborator:${project.id}`); setError(''); setNotice('');
+                try {
+                  await api[method](url, payload);
+                  setNotice('Assignment collaborators were updated and recorded.');
+                  await refresh();
+                } catch (requestError) {
+                  setError(requestError?.message || 'Collaborators were not changed.');
+                } finally { setBusyId(''); }
+              }}
+            />}
+            {recommendations[project.id] && <section className="assignment-recommendations" aria-label={`Employee recommendations for ${project.title || 'opportunity'}`}>
+              <h3>Employee recommendations</h3>
+              <p className="muted-text">{recommendations[project.id].explanation}</p>
+              {recommendations[project.id].required_skills?.length > 0
+                ? <p><strong>Recorded project requirements:</strong> {recommendations[project.id].required_skills.join(', ')}</p>
+                : <p className="muted-text">No verified project skills are recorded; skill fit is unknown.</p>}
+              {recommendations[project.id].candidates?.length > 0
+                ? <ul className="assignment-recommendation-list">{recommendations[project.id].candidates.map((candidate) => <li key={candidate.employee_id}>
+                  <strong>{candidate.employee_name}</strong>
+                  <span>{candidate.availability.replaceAll('_', ' ')} · workload {candidate.current_workload}/{candidate.capacity}</span>
+                  <span>Skill fit: {candidate.skill_fit.replaceAll('_', ' ')}</span>
+                  {candidate.matched_skills?.length > 0 && <span>Matched: {candidate.matched_skills.join(', ')}</span>}
+                  {candidate.missing_skills?.length > 0 && <span>Not verified: {candidate.missing_skills.join(', ')}</span>}
+                  <span>{candidate.explanation}</span>
+                </li>)}</ul>
+                : <p className="muted-text">No employee is currently eligible for this opportunity.</p>}
+            </section>}
           </article>;
         })}
       </div>}
-      {history && <section aria-label="Assignment history"><h3>Assignment history</h3><pre>{JSON.stringify(history, null, 2)}</pre></section>}
+      {history && <section aria-label="Assignment history"><h3>Assignment history</h3><ReadableRecord value={history} /></section>}
       <p className="muted-text">No availability is inferred in this screen. If no eligible, active employee has capacity, the backend leaves the opportunity unassigned.</p>
     </section>
   </div>;
+}
+
+function AssignmentCollaborators({ project, assignment, workforce, busy, onChange }) {
+  const [selectedUserId, setSelectedUserId] = useState('');
+  const collaboratorIds = Array.isArray(assignment.collaborator_ids) ? assignment.collaborator_ids : [];
+  const ownerId = String(assignment.assigned_to);
+  const candidates = workforce.filter((employee) => (
+    employee.user_id && String(employee.user_id) !== ownerId
+    && !collaboratorIds.some((id) => String(id) === String(employee.user_id))
+    && employee.is_active !== false && employee.availability === 'available'
+  ));
+  const nameFor = (id) => workforce.find((employee) => String(employee.user_id) === String(id))?.full_name || 'Organization teammate';
+  return <section className="assignment-collaborators" aria-label={`Collaboration for ${project.title || 'opportunity'}`}>
+    <div><strong>Collaborators</strong><p className="muted-text">Responsible ownership stays with one employee; collaborators provide additional support.</p></div>
+    {collaboratorIds.length ? <ul className="assignment-collaborator-list">{collaboratorIds.map((id) => <li key={id}>
+      <span>{nameFor(id)}</span><button type="button" className="secondary-btn" disabled={busy} onClick={() => onChange('del', `/assignments/${encodeURIComponent(project.id)}/collaborators/${encodeURIComponent(id)}`)}>Remove</button>
+    </li>)}</ul> : <p className="muted-text">No collaborators added.</p>}
+    {candidates.length ? <div className="team-row-actions">
+      <label className="sr-only" htmlFor={`collaborator-${project.id}`}>Add collaborator to {project.title || 'opportunity'}</label>
+      <select id={`collaborator-${project.id}`} value={selectedUserId} disabled={busy} onChange={(event) => setSelectedUserId(event.target.value)}>
+        <option value="">Choose an available teammate</option>{candidates.map((employee) => <option key={employee.user_id} value={employee.user_id}>{employee.full_name || 'Teammate'} · {employee.current_workload}/{employee.capacity}</option>)}
+      </select>
+      <button type="button" className="secondary-btn" disabled={busy || !selectedUserId} onClick={() => onChange('post', `/assignments/${encodeURIComponent(project.id)}/collaborators`, { user_id: selectedUserId })}>{busy ? 'Saving…' : 'Add collaborator'}</button>
+    </div> : <p className="muted-text">No additional available teammates are listed.</p>}
+  </section>;
 }
 
 function isAdminRole(role) { return role === 'admin'; }

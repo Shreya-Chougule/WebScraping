@@ -24,6 +24,21 @@ os.environ["AUTH_REQUIRED"] = "false"
 os.environ["ALLOW_GUEST_AUTH"] = "true"
 os.environ["SCRAPESCOUT_TEST_LEGACY_PROJECT_ENDPOINTS"] = "1"
 os.environ["JWT_SECRET_KEY"] = "pytest-only-signing-key-not-a-credential"
+# Isolate production feature gates from a developer's opt-in `.env`; tests that
+# exercise an enabled capability must opt in explicitly with monkeypatch.
+for _feature_gate in (
+    "TRUELANCER_AUTOMATED_DISCOVERY_ENABLED",
+    "HIMALAYAS_AUTOMATED_DISCOVERY_ENABLED",
+    "QUALIFICATION_ATOMIC_RPC_ENABLED",
+    "SCHEDULER_ENABLED",
+    "AGENT_ACTION_PERSISTENCE_ENABLED",
+    "AGENT_WORKFLOW_PERSISTENCE_ENABLED",
+    "AGENT_AUTOMATION_WORKER_ENABLED",
+    "AGENT_AUTOMATION_EVENT_LEDGER_ENABLED",
+    "AGENT_AUTOMATION_GLOBAL_CONTROL_ENABLED",
+    "PLATFORM_OUTCOME_LEDGER_ENABLED",
+):
+    os.environ[_feature_gate] = "false"
 # Never let the local developer .env turn a test into a real backend or
 # provider request. `load_dotenv(override=False)` must preserve these empty
 # test values when application modules are imported during collection.

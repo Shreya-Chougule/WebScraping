@@ -27,8 +27,9 @@ describe('Persistent Team page', () => {
     }) };
     render(<TeamPage api={api} currentUser={admin} formatTimestamp={(value) => value || '—'} />);
 
-    expect(await screen.findByText('org-synthetic')).toBeInTheDocument();
-    expect(screen.getByText('team-a · organization')).toBeInTheDocument();
+    expect(await screen.findByText('Organization access')).toBeInTheDocument();
+    expect(screen.queryByText('org-synthetic')).not.toBeInTheDocument();
+    expect(screen.getByText('Authorized team · organization')).toBeInTheDocument();
     expect(screen.getByText('employee@example.test')).toBeInTheDocument();
     expect(screen.getByText('employee')).toBeInTheDocument();
     expect(screen.getByRole('status')).toHaveTextContent(/team creation and assignment are paused until the reviewed database migration is installed/i);
@@ -84,21 +85,60 @@ describe('Persistent Team page', () => {
 });
 
 describe('Production automation availability', () => {
-  test('reports restricted capabilities and exposes no production mutation controls', () => {
-    const api = { get: jest.fn(), post: jest.fn(), patch: jest.fn(), delete: jest.fn() };
+  test('reports actual automation gates and exposes the backend-gated discovery controls', async () => {
+    const api = {
+      get: jest.fn(async (path) => path.endsWith('/status') ? ({
+        global_state: { engine_enabled: false, emergency_stopped: false },
+        settings: { enabled: false, paused: false, version: 0, daily_execution_budget: 0 },
+        jobs: [], worker_enabled: false, action_persistence_enabled: false,
+        workflow_persistence_enabled: false, can_manage: true,
+      }) : ({ runs: [], history: [] })),
+      put: jest.fn().mockResolvedValue({}), post: jest.fn(), patch: jest.fn(), delete: jest.fn(),
+    };
     const { container } = render(<AutomationSettingsPage api={api} currentUser={admin} demoMode={false} />);
 
     expect(screen.getByTestId('production-automation-status')).toHaveTextContent(/Truelancer discovery/i);
-    expect(screen.getByTestId('production-automation-status')).toHaveTextContent(/ScraperAPI technical support is confirmed/i);
-    expect(screen.getByTestId('production-automation-status')).toHaveTextContent(/marketplace permission.*pending/i);
-    expect(screen.getByTestId('production-automation-status')).toHaveTextContent(/Scheduler.*Execution disabled/i);
+    expect(screen.getByTestId('production-automation-status')).toHaveTextContent(/authorized bounded public retrieval through ScraperAPI/i);
+    expect(screen.getByRole('button', { name: /Fetch and save listings/i })).toBeDisabled();
+    expect(screen.getByTestId('production-automation-status')).toHaveTextContent(/Scheduled agent workflows/i);
     expect(screen.getByTestId('production-automation-status')).toHaveTextContent(/External outreach.*Dispatch disabled/i);
-    expect(screen.getByTestId('production-automation-status')).toHaveTextContent(/Qualification writes/i);
-    expect(screen.getByRole('note')).toHaveTextContent(/remain unavailable/i);
-    expect(container.querySelectorAll('button')).toHaveLength(0);
-    expect(api.get).not.toHaveBeenCalled();
+    expect(screen.getByTestId('production-automation-status')).toHaveTextContent(/Qualification rules.*versioned company criteria/i);
+    expect(screen.getByTestId('production-automation-status')).toHaveTextContent(/Recurring discovery is not running/i);
+    expect(screen.getByTestId('production-automation-status')).not.toHaveTextContent(/awaits marketplace permission/i);
+    expect(screen.getByRole('note')).toHaveTextContent(/unattended scheduling remain independently gated/i);
+    expect(await screen.findByRole('button', { name: 'Save organization policy' })).toBeInTheDocument();
+    expect(container.querySelectorAll('button').length).toBeGreaterThan(0);
+    expect(api.get).toHaveBeenCalledWith('/agent/automation/status');
     expect(api.post).not.toHaveBeenCalled();
     expect(api.patch).not.toHaveBeenCalled();
     expect(api.delete).not.toHaveBeenCalled();
+  });
+
+  test('submits bounded technology and currency-aware budget filters to the authorized fetch handler', async () => {
+    const api = {
+      get: jest.fn(async (path) => path.endsWith('/status') ? ({
+        global_state: { engine_enabled: false, emergency_stopped: false },
+        settings: { enabled: false, paused: false, version: 0, daily_execution_budget: 0 },
+        jobs: [], worker_enabled: false, action_persistence_enabled: false,
+        workflow_persistence_enabled: false, can_manage: true,
+      }) : ({ runs: [], history: [] })),
+      put: jest.fn().mockResolvedValue({}), post: jest.fn(), patch: jest.fn(), delete: jest.fn(),
+    };
+    const onManualFetch = jest.fn();
+    render(<AutomationSettingsPage api={api} currentUser={admin} demoMode={false}
+      liveDiscoveryEnabled liveDiscoveryMaxPages={2} onManualFetch={onManualFetch} />);
+
+    expect(screen.getByTestId('production-automation-status')).toHaveTextContent(/One-shot ready/i);
+    expect(screen.getByTestId('production-automation-status')).toHaveTextContent(/Recurring discovery is not running/i);
+    fireEvent.change(screen.getByLabelText('Technology'), { target: { value: 'React' } });
+    fireEvent.change(screen.getByLabelText('Minimum budget'), { target: { value: '50000' } });
+    fireEvent.change(screen.getByLabelText('Currency'), { target: { value: 'INR' } });
+    fireEvent.change(screen.getByLabelText(/Pages/), { target: { value: '2' } });
+    fireEvent.click(screen.getByRole('button', { name: /Fetch and save listings/i }));
+
+    expect(onManualFetch).toHaveBeenCalledWith({
+      query: 'public freelance listings', max_pages: 2, technology: 'React',
+      minimum_budget: 50000, maximum_budget: null, budget_currency: 'INR',
+    });
   });
 });

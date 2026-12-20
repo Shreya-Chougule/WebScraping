@@ -29,13 +29,27 @@ CREATE TABLE auth.users (
     raw_user_meta_data jsonb
 );
 
-CREATE TABLE public.sources (id uuid PRIMARY KEY, name text);
+CREATE TABLE public.sources (id uuid PRIMARY KEY, name text, base_url text);
 CREATE TABLE public.duplicate_records (id uuid PRIMARY KEY);
 CREATE TABLE public.keywords (id uuid PRIMARY KEY, keyword text);
 CREATE TABLE public.projects (
     id uuid PRIMARY KEY,
     source_id uuid,
+    title text,
+    description text,
+    project_type text,
+    required_technologies text[] NOT NULL DEFAULT ARRAY[]::text[],
+    client_name text,
+    contact_info text,
+    location text,
+    budget text,
+    currency text,
+    posted_date timestamptz,
+    deadline timestamptz,
     original_url text UNIQUE,
+    category text,
+    confidence_score numeric,
+    is_duplicate boolean NOT NULL DEFAULT false,
     CONSTRAINT fk_projects_source FOREIGN KEY(source_id) REFERENCES public.sources(id),
     CONSTRAINT projects_source_id_fkey FOREIGN KEY(source_id) REFERENCES public.sources(id)
 );

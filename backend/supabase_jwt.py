@@ -47,11 +47,29 @@ def _bounded_seconds(value: Any, default: int, maximum: int) -> int:
     return min(parsed, maximum)
 
 
+def _is_allowed_loopback_http_url(url: Any) -> bool:
+    """Permit local Supabase HTTP endpoints only in explicit dev/test modes."""
+    if os.getenv("ENVIRONMENT", "").strip().lower() not in {"development", "dev", "test"}:
+        return False
+    try:
+        parsed = urlparse(str(url))
+        return (
+            parsed.scheme == "http"
+            and parsed.hostname in {"localhost", "127.0.0.1", "::1"}
+            and parsed.username is None
+            and parsed.password is None
+            and not parsed.query
+            and not parsed.fragment
+        )
+    except (TypeError, ValueError):
+        return False
+
+
 def get_jwks_url() -> str:
     explicit = os.getenv("SUPABASE_JWKS_URL")
     if explicit:
         parsed = urlparse(explicit)
-        if parsed.scheme != "https" or not parsed.netloc:
+        if (parsed.scheme != "https" and not _is_allowed_loopback_http_url(explicit)) or not parsed.netloc:
             raise SupabaseTokenError("Supabase JWKS URL must use HTTPS.")
         return explicit
 
@@ -59,7 +77,7 @@ def get_jwks_url() -> str:
     if not project_url:
         raise SupabaseTokenError("Supabase URL is not configured.")
     parsed = urlparse(project_url)
-    if parsed.scheme != "https" or not parsed.netloc:
+    if (parsed.scheme != "https" and not _is_allowed_loopback_http_url(project_url)) or not parsed.netloc:
         raise SupabaseTokenError("Supabase URL must use HTTPS.")
     return project_url.rstrip("/") + "/auth/v1/.well-known/jwks.json"
 
@@ -83,9 +101,12 @@ def validate_supabase_jwt_configuration() -> None:
     jwks = urlparse(get_jwks_url())
     issuer = urlparse(get_issuer())
     audience = get_audience()
-    if jwks.scheme != "https" or not jwks.netloc:
+    jwks_url = get_jwks_url()
+    issuer_url = get_issuer()
+    if (jwks.scheme != "https" and not _is_allowed_loopback_http_url(jwks_url)) or not jwks.netloc:
         raise SupabaseTokenError("Supabase JWKS URL must use HTTPS.")
-    if issuer.scheme != "https" or not issuer.netloc or issuer.query or issuer.fragment:
+    if ((issuer.scheme != "https" and not _is_allowed_loopback_http_url(issuer_url))
+            or not issuer.netloc or issuer.query or issuer.fragment):
         raise SupabaseTokenError("Supabase JWT issuer must be a valid HTTPS URL.")
     if not audience:
         raise SupabaseTokenError("Supabase JWT audience is not configured.")

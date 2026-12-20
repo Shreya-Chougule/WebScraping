@@ -98,6 +98,74 @@ def test_gemini_request_contract_and_source_allowlists():
     assert "qualification_status" not in payload and "pending_review" not in payload
 
 
+def test_gemini_function_call_planning_sends_only_current_prompt_and_safe_catalog():
+    session = Mock()
+    session.post.return_value = _response(payload={"candidates": [{"content": {"parts": [{
+        "functionCall": {"name": "propose_scrapescout_actions", "args": {
+            "steps": [{"action_id": "opportunities.search", "arguments": {"query": "React"}}],
+        }}
+    }]}}]})
+    provider = _provider(session)
+
+    proposal = provider.plan_actions(
+        user_message="Find React projects",
+        action_metadata=[{
+            "action_id": "opportunities.search", "name": "Search opportunities",
+            "description": "Search authorized opportunities", "category": "read_only_retrieval",
+            "available": True, "organization_id": "must-not-pass", "handler": "must-not-pass",
+        }],
+        external_processing_consent=True,
+        requester_id="local-rate-limit-subject",
+    )
+
+    assert proposal["steps"][0]["action_id"] == "opportunities.search"
+    request = session.post.call_args.kwargs["json"]
+    assert len(request["contents"]) == 1
+    assert request["contents"][0]["parts"][0]["text"] == "Find React projects"
+    serialized = str(request)
+    for forbidden in (
+        "local-rate-limit-subject", "must-not-pass", "organization_id", "handler",
+        "conversation_history", "Approved synthetic knowledge", "synthetic history",
+        "org-opportunity-1", "org-1", "test-secret",
+    ):
+        assert forbidden not in serialized
+    assert request["tools"][0]["functionDeclarations"][0]["name"] == "propose_scrapescout_actions"
+    parameters = request["tools"][0]["functionDeclarations"][0]["parameters"]
+    # Gemini's constrained function schema stays small; all hard limits are
+    # enforced again by StructuredActionProposal and registered input models.
+    pending = [parameters]
+    schema_keys = set()
+    while pending:
+        current = pending.pop()
+        if isinstance(current, dict):
+            schema_keys.update(current)
+            pending.extend(current.values())
+        elif isinstance(current, list):
+            pending.extend(current)
+    assert "maxItems" not in schema_keys
+    assert "maxLength" not in schema_keys
+    assert parameters["properties"]["steps"]["items"]["required"] == ["action_id", "arguments"]
+    function_config = request["toolConfig"]["functionCallingConfig"]
+    assert function_config == {"mode": "AUTO"}
+    assert "allowedFunctionNames" not in function_config
+    system_instruction = request["systemInstruction"]["parts"][0]["text"]
+    assert "negative instruction are not requests to retrieve" in system_instruction
+    assert session.post.call_args.kwargs["allow_redirects"] is False
+
+
+def test_gemini_function_call_planning_enforces_consent_and_dlp_before_network():
+    session = Mock()
+    provider = _provider(session)
+    metadata = [{"action_id": "opportunities.search", "name": "Search", "description": "Search", "category": "read", "available": True}]
+    with pytest.raises(GeminiProviderError, match="consent"):
+        provider.plan_actions(user_message="Find projects", action_metadata=metadata,
+                              external_processing_consent=False)
+    with pytest.raises(GeminiProviderError, match="restricted"):
+        provider.plan_actions(user_message="Send client pricing to x@example.com", action_metadata=metadata,
+                              external_processing_consent=True)
+    session.post.assert_not_called()
+
+
 def test_external_processing_is_denied_by_default():
     session = Mock()
     provider = _provider(session, allow_external_data=False)
@@ -115,6 +183,9 @@ def test_gemini_auth_and_invalid_request_errors_are_sanitized(status, expected):
     with pytest.raises(GeminiProviderError, match=expected) as exc:
         provider.generate(_context())
     assert "private-key" not in str(exc.value)
+    assert exc.value.code == (
+        "authentication_failed" if status in (401, 403) else "request_rejected"
+    )
 
 
 def test_gemini_retries_rate_limit_once_then_succeeds():
@@ -292,6 +363,52 @@ def test_supabase_assistant_retrieval_is_tenant_and_assignment_scoped():
     assert [record["id"] for record in singular.records] == ["association-1"]
 
 
+def test_supabase_assistant_returns_budget_only_for_explicit_request_and_applies_numeric_filters():
+    context = TrustedBusinessContext(
+        user_id="admin-1", organization_id="org-1", membership_id="membership-1",
+        role="admin", team_ids=frozenset(),
+    )
+    rows = [
+        {"id": "association-aurora", "canonical_project_id": "canonical-aurora",
+         "organization_id": "org-1", "qualifying_status": "approved"},
+        {"id": "association-other", "canonical_project_id": "canonical-other",
+         "organization_id": "org-1", "qualifying_status": "pending"},
+    ]
+
+    class ScopedOpportunityRepository(_OpportunityRepository):
+        def get_canonical_projects(self, ids):
+            projects = {
+                "canonical-aurora": {
+                    "id": "canonical-aurora", "title": "Aurora Library Platform",
+                    "category": "website", "required_technologies": ["React", "Python"],
+                    "budget": "52000", "currency": "INR", "deadline": None,
+                },
+                "canonical-other": {
+                    "id": "canonical-other", "title": "Unrelated analytics dashboard",
+                    "category": "software", "required_technologies": ["React"],
+                    "budget": "90000", "currency": "INR", "deadline": None,
+                },
+            }
+            return [projects[key] for key in ids if key in projects]
+
+    retriever = SupabaseOpportunityAssistantRetriever(
+        context=context, repository=ScopedOpportunityRepository(rows),
+        assignment_service=_Assignments([]),
+    )
+    exact = retriever.retrieve(context, "What is the budget for Project Aurora?")
+    assert [row["id"] for row in exact.records] == ["association-aurora"]
+    assert exact.records[0]["budget"] == "52000"
+    assert exact.records[0]["currency"] == "INR"
+
+    filtered = retriever.retrieve(context, "Show website projects above INR 50,000")
+    assert [row["id"] for row in filtered.records] == ["association-aurora"]
+    assert filtered.records[0]["budget"] == "52000"
+
+    ordinary = retriever.retrieve(context, "Show React opportunities")
+    assert [row["id"] for row in ordinary.records] == ["association-aurora", "association-other"]
+    assert all("budget" not in row and "deadline" not in row for row in ordinary.records)
+
+
 def test_supabase_assistant_retrieval_refuses_unverified_scope_and_unsupported_data():
     context = TrustedBusinessContext(
         user_id="user-1", organization_id="org-1", membership_id="membership-1",
@@ -371,7 +488,8 @@ def test_assistant_dashboard_counts_only_authorized_linked_records():
     result = retriever.retrieve(context, "show dashboard business metrics")
 
     assert result.available is True
-    assert len(result.records) == 1
-    assert result.records[0]["summary"] == (
-        "Linked opportunities: 1. Current assignments: 1. Deals: 1. Follow-ups: 1."
-    )
+    assert result.records == []
+    assert "Organization opportunities: 1." in result.summary_text
+    assert "Current assignments: 1." in result.summary_text
+    assert "Active deals: 1." in result.summary_text
+    assert "Follow-ups: 1." in result.summary_text

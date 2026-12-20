@@ -190,6 +190,15 @@ class ProductionAuthMiddleware:
             (request.method == "GET" and path == "/platforms/intakes")
             or (request.method == "GET" and re.fullmatch(r"/platforms/intakes/[^/]+/canonical-matches", path) is not None)
             or (request.method == "POST" and re.fullmatch(r"/platforms/intakes/[^/]+/link", path) is not None)
+            or (
+                request.method == "POST"
+                and re.fullmatch(
+                    r"/platforms/intakes/[^/]+/promote", path
+                ) is not None
+                and os.getenv(
+                    "INTAKE_PROMOTION_ENABLED", "false"
+                ).strip().lower() == "true"
+            )
         )
         platform_qualification_read = request.method == "GET" and path == "/platforms/qualification/config"
         platform_qualification_history_read = (
@@ -277,6 +286,12 @@ class ProductionAuthMiddleware:
                     or (path.startswith("/scraping-runs") and method in {"POST", "PATCH", "DELETE"})
                     or (path == "/scrape/truelancer/manual")
                     or (method == "POST" and re.fullmatch(r"/platforms/intakes/[^/]+/link", path) is not None)
+                    or (
+                        method == "POST"
+                        and re.fullmatch(
+                            r"/platforms/intakes/[^/]+/promote", path
+                        ) is not None
+                    )
                     or (method == "GET" and re.fullmatch(r"/platforms/intakes/[^/]+/canonical-matches", path) is not None)
                     or (path == "/platforms/qualification/config" and method == "PUT")
                     or (method == "POST" and re.fullmatch(r"/platforms/[^/]+/outcomes", path) is not None)

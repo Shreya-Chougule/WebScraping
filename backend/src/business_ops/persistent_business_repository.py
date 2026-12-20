@@ -22,7 +22,7 @@ from .models import (
     InternalReminderRecord, MessageDirection,
     MessageKind, MessageRecord, MessageTemplateRecord, NegotiationRecord,
     PricingApprovalRecord, PricingApprovalStatus, PricingLineItemRecord,
-    ProposalAuditRecord, ProposalRecord, ProposalStatus, ProposalVersionRecord,
+    ProposalAuditRecord, ProposalMilestone, ProposalRecord, ProposalStatus, ProposalVersionRecord,
     CounterofferRecord, TemplateType,
 )
 from .persistent_contacts_templates import PersistentContactsTemplatesRepository
@@ -33,12 +33,13 @@ class PersistentBusinessRepository(PersistentContactsTemplatesRepository):
     # decide_business_counteroffer atomically updates the counteroffer,
     # negotiation state, and immutable proposal audit history.
     counteroffer_decisions_are_atomic = True
+    counteroffer_creation_is_atomic = True
+    proposal_revisions_are_atomic = True
 
     """Persistent repository slice shared by request-scoped business services."""
 
     def __init__(self, *, client: Any, context: TrustedBusinessContext) -> None:
         super().__init__(client=client, context=context)
-        self._pending_pricing_metadata: dict[str, tuple[str, str]] = {}
         self.follow_up_rpcs = PersistentFollowUpRPCAdapter(
             client=client, bound_organization_id=self.organization_id)
 
@@ -89,6 +90,8 @@ class PersistentBusinessRepository(PersistentContactsTemplatesRepository):
             message_kind=MessageKind(row["kind"]), channel=CommunicationChannel(data["channel"]),
             template_id=data.get("template_id"), template_version=data.get("template_version"),
             subject=data.get("subject"), body=str(row["body"]),
+            context={str(key): str(value) for key, value in (data.get("context") or {}).items()
+                     if isinstance(key, str) and isinstance(value, str)},
             sender_user_id=str(row["actor_id"]) if row.get("actor_id") else None,
             delivery_status=DeliveryStatus(row["delivery_status"]),
             idempotency_key=row.get("idempotency_key"),
@@ -181,6 +184,7 @@ class PersistentBusinessRepository(PersistentContactsTemplatesRepository):
             "p_idempotency_key": message.idempotency_key or message.id,
             "p_data": {"opportunity_id": message.project_id, "contact_id": message.contact_id,
                 "channel": message.channel.value, "body": message.body, "subject": message.subject,
+                "context": message.context,
                 "template_id": message.template_id, "template_version": message.template_version,
                 "knowledge_entry_ids": message.knowledge_entry_ids,
                 "requires_manual_action": message.requires_manual_action,
@@ -223,8 +227,9 @@ class PersistentBusinessRepository(PersistentContactsTemplatesRepository):
                 id=str(item["id"]), follow_up_id=str(row["id"]),
                 action=FollowUpAction({"claimed": "due"}.get(item["action"], item["action"])),
                 actor_user_id=str(item["actor_id"]) if item.get("actor_id") else None,
-                details=(item.get("after_state") or {}).get("reason") or
-                        (item.get("after_state") or {}).get("failure"),
+                details=((item.get("after_state") or {}).get("reason") or
+                         (item.get("after_state") or {}).get("failure") or
+                         ("Pending manual follow-up updated." if item.get("action") == "updated" else None)),
                 created_at=item["created_at"],
             ) for item in history or []], created_at=row["created_at"], updated_at=row["updated_at"],
         )
@@ -293,6 +298,16 @@ class PersistentBusinessRepository(PersistentContactsTemplatesRepository):
             failure=_follow_up.last_error)
         return self._follow_up(row)
 
+    def update_follow_up_task(self, follow_up: FollowUpRecord, *, expected_updated_at,
+                              data_patch: Mapping[str, Any], idempotency_key: str):
+        row = self.follow_up_rpcs.update_follow_up_task(
+            context=self.context, follow_up_id=follow_up.id,
+            expected_updated_at=expected_updated_at.isoformat(),
+            due_at=follow_up.due_at.isoformat(), data_patch=data_patch,
+            idempotency_key=idempotency_key,
+        )
+        return self._follow_up(row, self._follow_up_history(str(row["id"])))
+
     def create_follow_up(self, follow_up: FollowUpRecord):
         if not follow_up.conversation_id or not follow_up.idempotency_key:
             raise ValueError("A conversation and idempotency key are required.")
@@ -329,6 +344,7 @@ class PersistentBusinessRepository(PersistentContactsTemplatesRepository):
                 "contact_id": reminder.contact_id,
                 "follow_up_id": reminder.follow_up_id,
                 "escalation_id": reminder.escalation_id,
+                "due_at": reminder.due_at.isoformat() if reminder.due_at else None,
             },
             idempotency_key=f"reminder:{self.organization_id}:{reminder.id}",
         )
@@ -342,7 +358,27 @@ class PersistentBusinessRepository(PersistentContactsTemplatesRepository):
             follow_up_id=(row.get("data") or {}).get("follow_up_id"),
             escalation_id=(row.get("data") or {}).get("escalation_id"),
             is_read=row.get("status") == "acknowledged",
+            due_at=(row.get("data") or {}).get("due_at"),
             created_at=row["created_at"],
+        )
+
+    def get_reminder(self, reminder_id: str) -> Optional[InternalReminderRecord]:
+        row = self._one("business_reminders", reminder_id)
+        if row is None:
+            return None
+        if self.context.role == "viewer":
+            raise PermissionError("Viewers cannot access internal reminders.")
+        if self.context.role == "employee" and row.get("recipient_user_id") != self.context.user_id:
+            return None
+        data = row.get("data") or {}
+        return InternalReminderRecord(
+            id=str(row["id"]), reminder_type=row["reminder_type"],
+            title=str(data.get("title", "")), message=str(data.get("message", "")),
+            project_id=str(row["opportunity_id"]) if row.get("opportunity_id") else None,
+            responsible_user_id=str(row["recipient_user_id"]) if row.get("recipient_user_id") else None,
+            contact_id=data.get("contact_id"), follow_up_id=data.get("follow_up_id"),
+            escalation_id=data.get("escalation_id"), is_read=row.get("status") == "acknowledged",
+            due_at=data.get("due_at"), created_at=row["created_at"],
         )
 
     def list_reminders(self, *, responsible_user_id=None, unread_only=False, limit=100, offset=0):
@@ -368,9 +404,12 @@ class PersistentBusinessRepository(PersistentContactsTemplatesRepository):
             message=str((row.get("data") or {}).get("message", "")),
             project_id=str(row["opportunity_id"]) if row.get("opportunity_id") else None,
             responsible_user_id=str(row["recipient_user_id"]), is_read=row.get("status") == "acknowledged",
+            is_resolved=row.get("status") == "resolved", resolved_at=row.get("resolved_at"),
+            resolution=(row.get("data") or {}).get("resolution"),
             contact_id=(row.get("data") or {}).get("contact_id"),
             follow_up_id=(row.get("data") or {}).get("follow_up_id"),
             escalation_id=(row.get("data") or {}).get("escalation_id"),
+            due_at=(row.get("data") or {}).get("due_at"),
             created_at=row["created_at"]) for row in rows]
         return records, len(records)
 
@@ -383,7 +422,28 @@ class PersistentBusinessRepository(PersistentContactsTemplatesRepository):
             title=str((row.get("data") or {}).get("title", "")),
             message=str((row.get("data") or {}).get("message", "")),
             project_id=str(row["opportunity_id"]) if row.get("opportunity_id") else None,
-            responsible_user_id=str(row["recipient_user_id"]), is_read=row.get("status") == "acknowledged",
+            responsible_user_id=str(row["recipient_user_id"]),
+            is_read=row.get("status") in {"acknowledged", "resolved"},
+            is_resolved=row.get("status") == "resolved", resolved_at=row.get("resolved_at"),
+            resolution=(row.get("data") or {}).get("resolution"),
+            due_at=(row.get("data") or {}).get("due_at"),
+            created_at=row["created_at"])
+
+    def resolve_reminder(self, reminder_id: str, responsible_user_id: str,
+                         resolution: str, idempotency_key: str):
+        if responsible_user_id != self.context.user_id:
+            raise PermissionError("Only the authenticated reminder recipient may resolve it.")
+        row = self.follow_up_rpcs.resolve_reminder(context=self.context,
+            reminder_id=reminder_id, resolution=resolution,
+            idempotency_key=idempotency_key)
+        return InternalReminderRecord(id=str(row["id"]), reminder_type=row["reminder_type"],
+            title=str((row.get("data") or {}).get("title", "")),
+            message=str((row.get("data") or {}).get("message", "")),
+            project_id=str(row["opportunity_id"]) if row.get("opportunity_id") else None,
+            responsible_user_id=str(row["recipient_user_id"]), is_read=True,
+            is_resolved=row.get("status") == "resolved", resolved_at=row.get("resolved_at"),
+            resolution=(row.get("data") or {}).get("resolution"),
+            due_at=(row.get("data") or {}).get("due_at"),
             created_at=row["created_at"])
 
     def create_escalation(self, escalation: EscalationRecord):
@@ -401,13 +461,18 @@ class PersistentBusinessRepository(PersistentContactsTemplatesRepository):
     @staticmethod
     def _escalation(row, history=None):
         data = row.get("data") or {}
+        status = row.get("status", "active")
+        if data.get("acknowledged_at") and status == "active":
+            status = "acknowledged"
         return EscalationRecord(id=str(row["id"]), reason=data.get("reason"),
             severity=data.get("severity", "medium"), responsible_user_id=str(row["recipient_user_id"])
             if row.get("recipient_user_id") else None, project_id=str(row["opportunity_id"])
             if row.get("opportunity_id") else None, contact_id=data.get("contact_id"),
-            follow_up_id=data.get("follow_up_id"), status=row.get("status", "active"),
-            details=data.get("details"), acknowledged_by=str(row["resolved_by"])
-            if row.get("resolved_by") else None, acknowledged_at=row.get("resolved_at"),
+            follow_up_id=data.get("follow_up_id"), status=status,
+            details=data.get("details"), acknowledged_by=data.get("acknowledged_by"),
+            acknowledged_at=data.get("acknowledged_at"),
+            resolved_by=str(row["resolved_by"]) if row.get("resolved_by") else None,
+            resolved_at=row.get("resolved_at"),
             resolution=row.get("resolution") or data.get("resolution"),
             history=[{"action": item.get("action", ""),
                 "actor_id": str(item["actor_id"]) if item.get("actor_id") else "",
@@ -450,9 +515,10 @@ class PersistentBusinessRepository(PersistentContactsTemplatesRepository):
     def update_escalation(self, escalation: EscalationRecord):
         action = "resolved" if escalation.status.value in {"resolved", "dismissed"} else "acknowledged"
         row = self.follow_up_rpcs.transition_escalation(context=self.context,
-            escalation_id=escalation.id, action=action, resolution=escalation.details,
+            escalation_id=escalation.id, action=action,
+            resolution=escalation.resolution if action == "resolved" else None,
             idempotency_key=f"escalation:{escalation.id}:{action}:{self.context.user_id}")
-        return self._escalation(row)
+        return self._escalation(row, self._escalation_history(escalation.id))
 
     @staticmethod
     def _deal(row: Mapping[str, Any]) -> DealRecord:
@@ -689,8 +755,9 @@ class PersistentBusinessRepository(PersistentContactsTemplatesRepository):
         if deal is None:
             raise RuntimeError("Persistent proposal relationship is unavailable.")
         values = {key: data.get(key) for key in (
-            "title", "description", "scope_of_work", "deliverables", "assumptions",
+            "title", "description", "scope_of_work", "objectives", "deliverables", "assumptions",
             "exclusions", "estimated_timeline", "payment_terms", "valid_until")}
+        values["milestones"] = [ProposalMilestone.model_validate(item) for item in (data.get("milestones") or [])]
         return ProposalRecord(id=str(row["id"]), deal_id=str(row["deal_id"]),
             project_id=str(deal["opportunity_id"]), contact_id=str(deal["contact_id"]),
             currency=str(row["currency"]).strip(), current_version=int(row["current_version"]),
@@ -726,7 +793,9 @@ class PersistentBusinessRepository(PersistentContactsTemplatesRepository):
     def create_proposal(self, proposal: ProposalRecord):
         snapshot = {key: value for key, value in {
             "title": proposal.title, "description": proposal.description,
-            "scope_of_work": proposal.scope_of_work, "deliverables": proposal.deliverables,
+            "scope_of_work": proposal.scope_of_work, "objectives": proposal.objectives,
+            "deliverables": proposal.deliverables,
+            "milestones": [item.model_dump(mode="json") for item in proposal.milestones],
             "assumptions": proposal.assumptions, "exclusions": proposal.exclusions,
             "estimated_timeline": proposal.estimated_timeline, "payment_terms": proposal.payment_terms,
             "valid_until": proposal.valid_until.isoformat() if proposal.valid_until else None,
@@ -781,6 +850,29 @@ class PersistentBusinessRepository(PersistentContactsTemplatesRepository):
                           order="version", desc=False)
         return [self._version(row) for row in rows]
 
+    def revise_proposal(self, proposal: ProposalRecord, version: ProposalVersionRecord):
+        """Apply the version and proposal snapshot in one reviewed transaction."""
+        current = self.get_proposal(proposal.id)
+        if current is None:
+            raise RuntimeError("Persistent proposal was not found in the active organization.")
+        if current.current_version >= version.version:
+            prior = next((row for row in self.list_proposal_versions(proposal.id)
+                         if row.version == version.version), None)
+            expected = {str(key): "" if value is None else str(value)
+                        for key, value in self._proposal_data(proposal).items()}
+            if prior and prior.created_by == version.created_by and prior.snapshot == expected:
+                return current
+            raise RuntimeError("Proposal revision conflicts with the existing version history.")
+        if current.current_version != version.previous_version:
+            raise RuntimeError("Proposal version changed; reload before revising it.")
+        row = self._required_rpc("revise_business_proposal", {
+            **self._actor_args(), "p_proposal_id": proposal.id,
+            "p_expected_version": version.previous_version,
+            "p_snapshot": self._proposal_data(proposal), "p_currency": proposal.currency,
+            "p_idempotency_key": f"{proposal.id}:version:{version.version}",
+        })
+        return self._proposal(row)
+
     def update_proposal(self, proposal: ProposalRecord):
         current = self.get_proposal(proposal.id)
         if current is None:
@@ -834,10 +926,22 @@ class PersistentBusinessRepository(PersistentContactsTemplatesRepository):
         })
         return self._proposal(row)
 
+    def transition_proposal_atomic(self, proposal_id: str, action: str, reason: str | None,
+                                   idempotency_key: str) -> ProposalRecord:
+        if action not in {"submit", "approve", "reject", "ready"} or not idempotency_key.strip():
+            raise ValueError("A supported proposal review action and idempotency key are required.")
+        row = self._required_rpc("transition_business_proposal", {
+            **self._actor_args(), "p_proposal_id": proposal_id, "p_action": action,
+            "p_reason": reason, "p_idempotency_key": idempotency_key,
+        })
+        return self._proposal(row)
+
     @staticmethod
     def _proposal_data(proposal: ProposalRecord) -> dict[str, Any]:
         return {"title": proposal.title, "description": proposal.description,
-            "scope_of_work": proposal.scope_of_work, "deliverables": proposal.deliverables,
+            "scope_of_work": proposal.scope_of_work, "objectives": proposal.objectives,
+            "deliverables": proposal.deliverables,
+            "milestones": [item.model_dump(mode="json") for item in proposal.milestones],
             "assumptions": proposal.assumptions, "exclusions": proposal.exclusions,
             "estimated_timeline": proposal.estimated_timeline, "payment_terms": proposal.payment_terms,
             "valid_until": proposal.valid_until.isoformat() if proposal.valid_until else None,
@@ -865,17 +969,25 @@ class PersistentBusinessRepository(PersistentContactsTemplatesRepository):
         return result
 
     def replace_pricing_lines(self, proposal_id: str, version: int, lines: list[PricingLineItemRecord]):
+        proposal = self.get_proposal(proposal_id)
+        if proposal is None:
+            raise RuntimeError("Proposal is unavailable in the active organization.")
+        return self.save_pricing_draft_atomic(
+            proposal_id, version, proposal.currency, proposal.pricing_type.value, lines
+        )
+
+    def save_pricing_draft_atomic(
+        self, proposal_id: str, version: int, currency: str, pricing_type: str,
+        lines: list[PricingLineItemRecord],
+    ):
         self._assert_role({"admin", "employee"})
         payload = [{"item_name": line.item_name, "quantity": str(line.quantity),
             "unit_price": str(line.unit_price), "discount_percent": str(line.discount_percent),
             "tax_rate": str(line.tax_rate), "description": line.description, "unit": line.unit}
             for line in lines]
-        metadata = self._pending_pricing_metadata.pop(proposal_id, None)
-        proposal = self.get_proposal(proposal_id)
-        if proposal is None:
-            raise RuntimeError("Proposal is unavailable in the active organization.")
-        currency, pricing_type = metadata or (proposal.currency, proposal.pricing_type.value)
-        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        currency = currency.strip().upper()
+        canonical = json.dumps({"version": version, "currency": currency,
+            "pricing_type": pricing_type, "lines": payload}, sort_keys=True, separators=(",", ":"))
         key = "pricing:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
         response = self.client.rpc("replace_business_pricing_lines", {
             **self._actor_args(), "p_proposal_id": proposal_id, "p_version": version,
@@ -1035,7 +1147,8 @@ class PersistentBusinessRepository(PersistentContactsTemplatesRepository):
         row = self._required_rpc("decide_business_counteroffer", {
             **self._actor_args(), "p_counteroffer_id": counteroffer.id,
             "p_action": action, "p_reason": counteroffer.review_comments,
-            "p_idempotency_key": f"counteroffer:{self.organization_id}:{counteroffer.id}:{action}:{self.context.user_id}",
+            "p_idempotency_key": counteroffer.idempotency_key or
+                f"counteroffer:{self.organization_id}:{counteroffer.id}:{action}:{self.context.user_id}",
         })
         return self._counteroffer_with_negotiation(row)
 

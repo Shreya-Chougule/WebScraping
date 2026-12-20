@@ -81,6 +81,7 @@ export async function apiRequest(path, options = {}) {
     body,
     responseType = 'json',
     signal,
+    timeoutMs,
     skipAuthErrorHandler = false,
     onUnauthorized,
   } = options;
@@ -112,13 +113,43 @@ export async function apiRequest(path, options = {}) {
   }
 
   let response;
+  const chatTimeoutMs = timeoutMs ?? (/^\/?chat(?:\/|$)/.test(path) ? 60000 : 0);
+  let timedOut = false;
+  let timeoutId = null;
+  let timeoutController = null;
+  let detachExternalAbort = null;
+  if (chatTimeoutMs > 0 && typeof AbortController !== 'undefined') {
+    timeoutController = new AbortController();
+    if (signal) {
+      if (signal.aborted) timeoutController.abort();
+      else {
+        const abortFromCaller = () => timeoutController.abort();
+        signal.addEventListener('abort', abortFromCaller, { once: true });
+        detachExternalAbort = () => signal.removeEventListener('abort', abortFromCaller);
+      }
+    }
+    fetchOptions.signal = timeoutController.signal;
+    timeoutId = setTimeout(() => {
+      timedOut = true;
+      timeoutController.abort();
+    }, chatTimeoutMs);
+  }
   try {
     response = await fetch(buildUrl(path), fetchOptions);
   } catch (err) {
+    if (timedOut) {
+      throw new ApiError(
+        'The assistant request timed out. The message may have been saved; retrying the same prompt is safe.',
+        { status: 504 }
+      );
+    }
     throw new ApiError(
       'Unable to reach the backend server. Please verify the API is running.',
       { status: 0, detail: err?.message || null }
     );
+  } finally {
+    if (timeoutId !== null) clearTimeout(timeoutId);
+    detachExternalAbort?.();
   }
 
   if (!response.ok) {
