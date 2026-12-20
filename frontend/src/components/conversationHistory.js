@@ -16,7 +16,7 @@ export function mergeConversationMessages(existing = [], incoming = []) {
  * used as a global deduplication key.
  */
 export function reconcileConfirmedTurn(
-  existing = [], optimisticMessageId, persistedUserMessageId, assistantMessage,
+  existing = [], optimisticMessageId, persistedUserMessageId, assistantMessage, persistedUserCreatedAt,
 ) {
   const messages = Array.isArray(existing) ? existing : [];
   if (!persistedUserMessageId) {
@@ -28,7 +28,13 @@ export function reconcileConfirmedTurn(
   const withoutOptimistic = messages.filter((message) => message?.id !== optimisticMessageId);
   const incoming = [];
   if (persistedUserMessageId && optimistic) {
-    incoming.push({ ...optimistic, id: persistedUserMessageId });
+    const persisted = messages.find(message => message?.id === persistedUserMessageId);
+    incoming.push({
+      ...optimistic,
+      ...(persisted || {}),
+      id: persistedUserMessageId,
+      createdAt: persistedUserCreatedAt || persisted?.createdAt || persisted?.created_at || optimistic.createdAt,
+    });
   }
   if (assistantMessage?.id) incoming.push(assistantMessage);
   return mergeConversationMessages(withoutOptimistic, incoming);

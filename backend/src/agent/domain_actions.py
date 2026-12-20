@@ -2374,6 +2374,7 @@ class AgentDomainActions:
         qualified = sum(1 for row in allowed_associations if _qualification_state(row)
                         in _APPROVED_QUALIFICATION_STATES)
         metric("Qualified opportunities", qualified)
+        metric("Rejected opportunities", len(evaluated) - qualified)
 
         pending_qualification = sum(
             1 for row in allowed_associations
@@ -2585,6 +2586,9 @@ class AgentDomainActions:
             "Filtered organization opportunities",
             "Qualified opportunities",
             "Pending qualification",
+            "Pending qualification not yet evaluated",
+            "Pending qualification with saved evaluation",
+            "Rejected opportunities",
             "Current assignments",
             "Pending follow-ups",
             "Overdue follow-ups",

@@ -182,6 +182,7 @@ export default function AssistantConversation({ compact = false, sessionKey = 'a
   const [pendingConsentMessage, setPendingConsentMessage] = useState('');
   const [agentRefreshToken, setAgentRefreshToken] = useState(0);
   const requestKeyRef = useRef(null);
+  const sendingRef = useRef(false);
   const consentRequired = !demoMode && providerAvailable && externalProcessingConsentRequired;
   const showConsentControl = !demoMode && (externalProcessingConsentRequired || externalProcessingConsent);
   const endRef = useRef(null);
@@ -218,7 +219,8 @@ export default function AssistantConversation({ compact = false, sessionKey = 'a
 
   const sendMessage = async (value = draft, { resubmission = false } = {}) => {
     const content = value.trim();
-    if (!content || loading || readOnly) return;
+    if (!content || loading || readOnly || sendingRef.current) return;
+    sendingRef.current = true;
     const consentGranted = consentRequired && externalProcessingConsent;
     if (api && (
       !requestKeyRef.current
@@ -317,6 +319,7 @@ export default function AssistantConversation({ compact = false, sessionKey = 'a
             requestTurn?.optimisticMessageId,
             response.user_message_id,
             assistantMessage,
+            response.user_message_created_at,
           );
         });
       } catch (requestError) {
@@ -324,9 +327,13 @@ export default function AssistantConversation({ compact = false, sessionKey = 'a
         // Keep the failed prompt ready so retrying keeps the same server key
         // and does not create a second optimistic message.
         setDraft(content);
-      } finally { setLoading(false); }
+      } finally {
+        sendingRef.current = false;
+        setLoading(false);
+      }
       return;
     }
+    sendingRef.current = false;
     setError('The assistant is temporarily unavailable. Please try again later.');
     setLoading(false);
   };
@@ -382,7 +389,7 @@ export default function AssistantConversation({ compact = false, sessionKey = 'a
           </div>
         )}
         {loading && <div className="assistant-typing" role="status"><span className="typing-dots" aria-hidden="true">•••</span> Thinking through your question…</div>}
-        {error && <div className="assistant-error" role="alert"><span>{error}</span>{!readOnly && <button type="button" onClick={() => sendMessage(messages[messages.length - 1]?.content || '')}>Retry</button>}</div>}
+        {error && <div className="assistant-error" role="alert"><span>{error}</span>{!readOnly && <button type="button" onClick={() => sendMessage(requestKeyRef.current?.content || draft)}>Retry</button>}</div>}
         <div ref={endRef} />
       </div>
       {!demoMode && typeof api?.get === 'function' && (

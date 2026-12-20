@@ -87,3 +87,15 @@ def test_cross_organization_access_denied():
         ["A", "B"], "org-1", "max"
     )
     assert not rows
+
+
+def test_organization_qualification_report_routes_to_analytics():
+    assert protected_read_action(
+        "Provide a read-only qualification status report for all opportunities in my organization."
+    ) == "analytics.business_summary"
+
+
+def test_qualification_count_question_routes_to_analytics():
+    assert protected_read_action(
+        "How many opportunities are pending qualification?"
+    ) == "analytics.business_summary"

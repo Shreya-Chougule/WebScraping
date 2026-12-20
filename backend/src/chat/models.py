@@ -96,6 +96,7 @@ class ChatResponse(BaseModel):
     # Identifies the exact persisted user turn corresponding to this answer.
     # Clients use it to replace only that turn's optimistic message.
     user_message_id: Optional[str] = None
+    user_message_created_at: Optional[datetime] = None
     knowledge_sources: List[Dict[str, Any]] = Field(default_factory=list)
     application_sources: List[Dict[str, Any]] = Field(default_factory=list)
     is_escalated: bool = False
