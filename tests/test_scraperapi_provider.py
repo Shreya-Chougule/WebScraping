@@ -41,8 +41,8 @@ from src.pipeline import run_truelancer_pipeline
 # Fixtures
 
 def test_default_timeout_allows_scraperapi_upstream_retry_window():
-    assert DEFAULT_TIMEOUT == 60
-    assert ScraperAPIClient(api_key="test-key").timeout == 60
+    assert DEFAULT_TIMEOUT == 80
+    assert ScraperAPIClient(api_key="test-key").timeout == 80
 # ---------------------------------------------------------------------------
 
 @pytest.fixture

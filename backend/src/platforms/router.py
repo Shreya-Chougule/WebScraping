@@ -8,6 +8,7 @@ middleware are reachable in the main application.
 """
 
 import hashlib
+import logging
 import csv
 import io
 import os
@@ -1241,6 +1242,10 @@ def discover_platform_opportunities(
             else:
                 result = adapter.discover(query=payload.query, max_pages=payload.max_pages)
         except Exception as exc:
+            logging.getLogger("scrapescout.discovery").warning(
+                "Discovery failed platform=%s error_type=%s",
+                platform_key, type(exc).__name__,
+            )
             # Provider exceptions are deliberately sanitized and do not include
             # response bodies, listing text, or request configuration.
             ledger_status = _record_discovery_run_outcome(
