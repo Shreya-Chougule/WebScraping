@@ -394,6 +394,34 @@ class EmptyScopedProposals(EmptyScopedService):
         return SimpleNamespace(proposals=[], total=0)
 
 
+def test_business_summary_explains_why_pending_counts_exceed_batch_evaluation_candidates():
+    rows = [
+        {"id": "pending-unevaluated", "organization_id": ORG, "qualifying_status": "pending",
+         "qualification_config_version": None},
+        {"id": "pending-saved-a", "organization_id": ORG, "qualifying_status": "pending_review",
+         "qualification_config_version": 4},
+        {"id": "pending-saved-b", "organization_id": ORG, "qualifying_status": "awaiting_review",
+         "qualification_config_version": 3},
+        {"id": "rejected-saved", "organization_id": ORG, "qualifying_status": "rejected",
+         "qualification_config_version": 4},
+    ]
+
+    class ScopedRows(EmptyScopedOpportunities):
+        def list_associations(self):
+            return rows
+
+    ctx = context()
+    empty = EmptyScopedService(ctx)
+    actions = AgentDomainActions(context=ctx, opportunity_repository=ScopedRows(),
+        assignment_service=empty, communication_service=empty, follow_up_service=empty,
+        deal_service=EmptyScopedDeals(ctx), proposal_service=EmptyScopedProposals(ctx))
+    result = actions.business_summary(ctx, BusinessAnalyticsInput(period="all"))
+    metrics = {row["title"]: row["details"].get("value") for row in result["items"]}
+    assert metrics["Pending qualification"] == 3
+    assert metrics["Pending qualification not yet evaluated"] == 1
+    assert metrics["Pending qualification with saved evaluation"] == 2
+
+
 def test_business_summary_distinguishes_empty_rate_from_zero_and_currency_totals():
     ctx = context()
     empty = EmptyScopedService(ctx)

@@ -1,4 +1,5 @@
 import pytest
+from types import SimpleNamespace
 
 from backend.src.agent.workflows import (
     OutputBinding,
@@ -45,3 +46,33 @@ def test_identical_bound_action_is_still_rejected():
             draft_step("outreach-1", 0),
             draft_step("outreach-2", 0),
         ])
+
+
+def test_qualification_assignment_outreach_template_binds_only_ranked_approved_records():
+    planner = SimpleNamespace(intent_router=SimpleNamespace(
+        discovery_arguments=lambda _instruction: {},
+        _rank_arguments=lambda _instruction: {},
+    ))
+    template_id, _, raw_steps = WorkflowPlanner._template(
+        planner, "Qualify, assign approved opportunities, and prepare outreach drafts",
+        selected_template_id="qualification-assignment-outreach",
+    )
+    assert template_id == "qualification-assignment-outreach"
+    assert raw_steps[0][1] == "qualification.evaluate_batch"
+    assert raw_steps[1][1] == "opportunities.rank"
+    assert raw_steps[1][2]["status"] == "approved"
+    assert raw_steps[1][4] == ("qualify",)
+    assign = raw_steps[2]
+    assert assign[1] == "assignments.auto_assign_qualified"
+    assert assign[3]["association_references"] == {
+        "source_step": "prioritize", "path": "items[*].association_id",
+    }
+    assert assign[4] == ("prioritize",)
+    drafts = raw_steps[3:]
+    assert len(drafts) == 5
+    for index, draft in enumerate(drafts):
+        assert draft[1] == "communications.prepare_outreach"
+        assert draft[2]["purpose"]
+        assert draft[3]["opportunity_reference"]["path"] == f"items[{index}].association_id"
+        assert draft[4] == ("prioritize", "assign")
+        assert draft[5]["operator"] == "exists"

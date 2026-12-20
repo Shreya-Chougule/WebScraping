@@ -3,6 +3,7 @@ import AssistantMarkdown from './AssistantMarkdown';
 import { friendlyAssistantError } from './assistantErrors';
 import AgentWorkflowPanel from './AgentWorkflowPanel';
 import AgentAutomationPanel from './AgentAutomationPanel';
+import { reconcileConfirmedTurn } from './conversationHistory';
 
 export const SUGGESTED_PROMPTS = [
   'Find projects related to Artificial Intelligence.',
@@ -259,6 +260,7 @@ export default function AssistantConversation({ compact = false, sessionKey = 'a
         ) {
           throw new Error('The assistant returned an incomplete response. Retrying the same message is safe.');
         }
+        const requestTurn = requestKeyRef.current;
         requestKeyRef.current = null;
         setAgentRefreshToken((current) => current + 1);
         setConversationId(response.conversation_id);
@@ -298,7 +300,7 @@ export default function AssistantConversation({ compact = false, sessionKey = 'a
               && message.content.includes('Only this message would be shared; company documents, records, and chat history stay here.')
             ))
             : current;
-          return [...visible, {
+          const assistantMessage = {
             id: response.message.id,
             role: response.message.role,
             content: response.message.content,
@@ -309,7 +311,13 @@ export default function AssistantConversation({ compact = false, sessionKey = 'a
             applicationSources: response.message.application_sources || response.application_sources || [],
             agentPlan: response.agent_plan || null,
             agentExecution: response.agent_execution || null,
-          }];
+          };
+          return reconcileConfirmedTurn(
+            visible,
+            requestTurn?.optimisticMessageId,
+            response.user_message_id,
+            assistantMessage,
+          );
         });
       } catch (requestError) {
         setError(friendlyAssistantError(requestError));

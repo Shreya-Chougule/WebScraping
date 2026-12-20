@@ -213,6 +213,7 @@ class ChatService:
         agent_plan: AgentActionPlan | None = None,
         agent_execution: dict[str, Any] | None = None,
         response_message_id: str | None = None,
+        user_message_id: str | None = None,
         generation_status: str = "local_only",
     ) -> ChatResponse:
         records = records or []
@@ -235,6 +236,7 @@ class ChatService:
         self._repository.add_message(assistant_msg)
         return ChatResponse(
             conversation_id=conversation.id, message=assistant_msg,
+            user_message_id=user_message_id,
             knowledge_sources=assistant_msg.knowledge_sources,
             application_sources=assistant_msg.application_sources,
             generation_status=generation_status,
@@ -492,6 +494,7 @@ class ChatService:
             "qualification_reason": "Review reason",
             "qualification_score": "Recorded qualification score",
             "qualification_status": "Qualification status",
+            "eligibility_status": "Eligibility status",
             "priority": "Priority",
             "status": "Status",
             "contact": "Project contact",
@@ -528,12 +531,12 @@ class ChatService:
                 if assigned:
                     return assigned
                 if row.get("assignment_lookup_available") is False:
-                    return "Assignment details are temporarily unavailable."
+                    return "Assignment information is unavailable because no authoritative assignment result was returned."
                 if row.get("assignment_lookup_available") is True:
                     return "No responsible employee is currently assigned."
                 if str(row.get("status") or "").casefold() in {"queued", "unassigned"}:
                     return "No responsible employee is assigned; this opportunity is in the shared queue."
-                return None
+                return "Assignment information is unavailable; no current assignment state was returned."
             if field_name == "contact":
                 contacts = row.get("contact_names")
                 if isinstance(contacts, list):
@@ -586,6 +589,8 @@ class ChatService:
                 return f"{score} points"
             if field_name == "qualification_status":
                 return str(row.get("qualifying_status") or row.get("qualification_status") or "").strip() or None
+            if field_name == "eligibility_status":
+                return str(row.get("eligibility_status") or "").strip() or None
             if field_name == "priority":
                 return str(row.get("priority") or "").strip() or None
             if field_name == "status":
@@ -608,7 +613,7 @@ class ChatService:
                     return value
                 return f"No {field_labels[field_name].casefold()} is recorded."
 
-            selected = records[:10]
+            selected = records[:plan.result_limit]
             if plan.mode == "compare" and len(selected) >= 2:
                 header = "| Project | " + " | ".join(field_labels[field] for field in labels) + " |"
                 separator = "|---|" + "|".join("---" for _ in labels) + "|"
@@ -658,7 +663,8 @@ class ChatService:
             return answer + (f"\n\n{result.limitation}" if result.limitation else "")
 
         lines = []
-        for row in records[:5]:
+        selected = records[:plan.result_limit]
+        for row in selected:
             title = str(row.get("title") or "Authorized record")[:200]
             details = []
             if row.get("category"):
@@ -677,7 +683,9 @@ class ChatService:
             if row.get("summary"):
                 details.append(str(row["summary"])[:300])
             lines.append(title + (" - " + "; ".join(details) if details else ""))
-        answer = "Here's what I found:\n\n" + "\n".join(f"- {line}" for line in lines)
+        latest = bool(re.search(r"\b(latest|newest|most recent|recently|recent)\b", query, re.I))
+        lead = f"Here are the {len(lines)} latest matching projects:" if latest else "Here's what I found:"
+        answer = lead + "\n\n" + "\n".join(f"- {line}" for line in lines)
         return answer + (f"\n\n{result.limitation}" if result.limitation else "")
 
     def _bind_identity(
@@ -899,6 +907,7 @@ class ChatService:
                         return ChatResponse(
                             conversation_id=conv.id,
                             message=prior_assistant,
+                            user_message_id=user_msg.id,
                             knowledge_sources=prior_assistant.knowledge_sources,
                             application_sources=prior_assistant.application_sources,
                             is_escalated=prior_assistant.is_escalated,
@@ -912,6 +921,7 @@ class ChatService:
 
         def persist_local_response(**values):
             values.setdefault("response_message_id", assistant_message_id)
+            values.setdefault("user_message_id", user_msg.id)
             return self._persist_local_response(**values)
 
         (prior_user_queries, prior_knowledge_source_ids,
@@ -1037,6 +1047,7 @@ class ChatService:
             return ChatResponse(
                 conversation_id=conv.id,
                 message=assistant_msg,
+                user_message_id=user_msg.id,
                 is_escalated=True,
                 escalation_reason=escalation,
                 escalation_message=ESCALATION_RESPONSE,
@@ -1057,6 +1068,7 @@ class ChatService:
             self._repository.add_message(assistant_msg)
             return ChatResponse(
                 conversation_id=conv.id, message=assistant_msg,
+                user_message_id=user_msg.id,
                 generation_status="local_only",
             )
 
@@ -1414,6 +1426,7 @@ class ChatService:
             self._repository.add_message(assistant_msg)
             return ChatResponse(
                 conversation_id=conv.id, message=assistant_msg,
+                user_message_id=user_msg.id,
                 generation_status="unavailable",
             )
 
@@ -1435,6 +1448,7 @@ class ChatService:
             self._repository.add_message(assistant_msg)
             return ChatResponse(
                 conversation_id=conv.id, message=assistant_msg,
+                user_message_id=user_msg.id,
                 generation_status="consent_required",
             )
 
@@ -1446,7 +1460,8 @@ class ChatService:
                 created_at=now,
             )
             self._repository.add_message(assistant_msg)
-            return ChatResponse(conversation_id=conv.id, message=assistant_msg, generation_status="restricted")
+            return ChatResponse(conversation_id=conv.id, message=assistant_msg,
+                                user_message_id=user_msg.id, generation_status="restricted")
 
         if getattr(self._provider, "requires_external_processing_consent", False):
             gen_context = GenerationContext(
@@ -1471,6 +1486,7 @@ class ChatService:
                 self._repository.add_message(assistant_msg)
                 return ChatResponse(
                     conversation_id=conv.id, message=assistant_msg,
+                    user_message_id=user_msg.id,
                     generation_status="rate_limited" if rate_limited else "unavailable",
                 )
             assistant_msg = ChatMessage(
@@ -1483,6 +1499,7 @@ class ChatService:
             self._repository.add_message(assistant_msg)
             return ChatResponse(
                 conversation_id=conv.id, message=assistant_msg,
+                user_message_id=user_msg.id,
                 is_escalated=result.is_escalated,
                 escalation_reason=result.escalation_reason,
                 generation_status="generated",
@@ -1571,6 +1588,7 @@ class ChatService:
                 self._repository.add_message(assistant_msg)
                 return ChatResponse(
                     conversation_id=conv.id, message=assistant_msg,
+                    user_message_id=user_msg.id,
                     generation_status="unavailable",
                 )
 
@@ -1613,6 +1631,7 @@ class ChatService:
             self._repository.add_message(assistant_msg)
             return ChatResponse(
                 conversation_id=conv.id, message=assistant_msg,
+                user_message_id=user_msg.id,
                 generation_status="rate_limited" if rate_limited else "unavailable",
             )
         approved_source_ids = {source_id for source_id in source_ids if source_id}
@@ -1653,6 +1672,7 @@ class ChatService:
         return ChatResponse(
             conversation_id=conv.id,
             message=assistant_msg,
+            user_message_id=user_msg.id,
             knowledge_sources=[
                 self._knowledge_source(e)
                 for e in knowledge_entries

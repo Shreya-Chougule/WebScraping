@@ -10,3 +10,26 @@ export function mergeConversationMessages(existing = [], incoming = []) {
     return leftTime - rightTime;
   });
 }
+
+/** Replace one optimistic client turn with its server-confirmed turn by ID.
+ * The same text may be sent legitimately more than once, so content is never
+ * used as a global deduplication key.
+ */
+export function reconcileConfirmedTurn(
+  existing = [], optimisticMessageId, persistedUserMessageId, assistantMessage,
+) {
+  const messages = Array.isArray(existing) ? existing : [];
+  if (!persistedUserMessageId) {
+    // Older/partial responses cannot safely identify the user turn. Keep the
+    // optimistic prompt until the authenticated history refresh can reconcile it.
+    return mergeConversationMessages(messages, assistantMessage?.id ? [assistantMessage] : []);
+  }
+  const optimistic = messages.find((message) => message?.id === optimisticMessageId);
+  const withoutOptimistic = messages.filter((message) => message?.id !== optimisticMessageId);
+  const incoming = [];
+  if (persistedUserMessageId && optimistic) {
+    incoming.push({ ...optimistic, id: persistedUserMessageId });
+  }
+  if (assistantMessage?.id) incoming.push(assistantMessage);
+  return mergeConversationMessages(withoutOptimistic, incoming);
+}

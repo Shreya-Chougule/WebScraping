@@ -230,7 +230,7 @@ class AgentRuntime:
         idempotency_key: str | None = None,
         prefer_scoped_retrieval: bool = False,
     ) -> AgentTurn | None:
-        from .read_intent import protected_read_action, explicit_read_only
+        from .read_intent import protected_read_action, explicit_read_only, explicit_workflow_preview
 
         protected_action = protected_read_action(message)
         local_plan = self.router.plan(message)
@@ -254,6 +254,40 @@ class AgentRuntime:
                     "Please ask a general question without requesting private data."
                 ),
                 generation_status="restricted",
+            )
+        if explicit_workflow_preview(message):
+            if local_plan is None or not local_plan.steps:
+                preview_plan = AgentActionPlan(
+                    intent=IntentKind.AMBIGUOUS, status=PlanStatus.CLARIFICATION_REQUIRED,
+                    planner="local",
+                    clarification_question="Which application workflow should I preview? No action was taken.",
+                )
+                return AgentTurn(plan=preview_plan, message=preview_plan.clarification_question)
+            evaluated = self._evaluate_without_execution(local_plan, context)
+            preview_steps = tuple(step.model_copy(update={
+                "status": StepStatus.UNAVAILABLE if step.status == StepStatus.UNAVAILABLE else StepStatus.PROPOSED,
+                "execution_result": {"status": "not_executed", "reason_code": "explicit_preview_only"},
+            }) for step in evaluated)
+            preview_plan = local_plan.model_copy(update={
+                "status": PlanStatus.PROPOSED, "steps": preview_steps,
+            })
+            names = []
+            for step in preview_steps:
+                try:
+                    definition = self.registry.resolve(step.action_id)
+                    name = definition.name
+                except UnknownActionError:
+                    name = "Unsupported action"
+                suffix = " — unavailable under current controls" if step.status == StepStatus.UNAVAILABLE else (
+                    " — requires approval" if step.policy.status in {
+                        PolicyStatus.CONFIRMATION_REQUIRED, PolicyStatus.DOMAIN_APPROVAL_REQUIRED,
+                    } else " — proposed only"
+                )
+                names.append(name + suffix)
+            return AgentTurn(
+                plan=preview_plan,
+                message="Preview only. No actions were executed and no workflow was started.\n\n"
+                        + "\n".join(f"- {name}" for name in names),
             )
         # Gemini sees only this message and code-owned action metadata. Its
         # output is a proposal or an ordinary response; it never executes tools.

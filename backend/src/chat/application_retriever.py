@@ -182,6 +182,7 @@ def _search_subject(query: str, plan) -> str:
         "one", "six", "seven", "eight", "nine", "ten", "company", "our", "existing",
         "business", "pipeline", "lead", "leads", "approved", "pending", "rejected",
         "statu", "approv", "reject", "pend", "bas", "categor", "discover", "includ",
+        "eligibility", "eligible", "ineligible",
         "yet", "employe", "employ", "employee", "employees", "assigned", "unassigned",
     }
     filter_terms: set[str] = set()
@@ -396,6 +397,8 @@ class LocalOpportunityAssistantRetriever:
                 safe_row["deadline"] = row.get("deadline")
             if "qualification_reason" in plan.fields:
                 safe_row["qualification_reason"] = row.get("qualification_reason")
+                safe_row["eligibility_status"] = row.get("eligibility_status")
+            if "eligibility_status" in plan.fields:
                 safe_row["eligibility_status"] = row.get("eligibility_status")
             if "qualification_score" in plan.fields or "priority" in plan.fields or plan.sort_field == "qualification_score":
                 safe_row["qualification_score"] = row.get("qualification_score")
@@ -810,6 +813,8 @@ class SupabaseOpportunityAssistantRetriever:
                         # Current authoritative fields remain usable; missing
                         # history is never replaced with a guessed score.
                         pass
+            if "eligibility_status" in plan.fields:
+                row["eligibility_status"] = association.get("eligibility_status")
             if "qualification_score" in plan.fields or "priority" in plan.fields or plan.sort_field == "qualification_score":
                 row["qualification_score"] = (
                     association.get("qualification_score")

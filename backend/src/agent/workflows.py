@@ -187,12 +187,27 @@ class WorkflowPlanner:
                     ))
             return "discovery-qualification-prioritization", "Discover and prioritize opportunities", steps
         if selected_template_id == "qualification-assignment-outreach" or (selected_template_id is None and (re.search(r"\b(qualif|assign)\w*\b.*\b(outreach|draft|message)\b", text))):
-            return "qualification-assignment-outreach", "Qualify, assign, and prepare drafts", [
-                ("qualify", "qualification.evaluate_batch", {"limit": 5}),
-                ("assign", "assignments.auto_assign_qualified", {},
-                 {"association_references": {"source_step": "qualify", "path": "items[*].association_id"}}),
-                ("draft", "communications.prepare_outreach", {}),
+            steps = [
+                ("qualify", "qualification.evaluate_batch", {"limit": 5}, {}, ()),
+                ("prioritize", "opportunities.rank", {"status": "approved", "limit": 5}, {}, ("qualify",)),
+                ("assign", "assignments.auto_assign_qualified",
+                 {"reason": "Authorized qualification-assignment workflow."},
+                 {"association_references": {
+                     "source_step": "prioritize", "path": "items[*].association_id",
+                 }}, ("prioritize",)),
             ]
+            # Bind each private draft to a validated, eligible, commercially
+            # approved ranked association. Missing rank rows are skipped.
+            for index in range(5):
+                source_path = f"items[{index}].association_id"
+                steps.append((
+                    f"outreach-{index + 1}", "communications.prepare_outreach",
+                    {"purpose": "Prepare an introduction draft for human review; do not send."},
+                    {"opportunity_reference": {"source_step": "prioritize", "path": source_path}},
+                    ("prioritize", "assign"),
+                    {"source_step": "prioritize", "path": source_path, "operator": "exists"},
+                ))
+            return "qualification-assignment-outreach", "Qualify, assign, and prepare drafts", steps
         if selected_template_id == "reply-follow-up" or (selected_template_id is None and (re.search(r"\b(reply|response)\b.*\b(follow[ -]?up|schedule)\b", text))):
             return "reply-follow-up", "Review replies and follow up", [
                 ("review-reply", "communications.review_reply", {}),

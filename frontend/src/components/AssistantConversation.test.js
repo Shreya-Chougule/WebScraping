@@ -72,6 +72,7 @@ test('retrying a failed chat turn reuses the request key and does not duplicate 
     .mockRejectedValueOnce(failure)
     .mockResolvedValueOnce({
       conversation_id: 'conversation-retry',
+      user_message_id: 'persisted-user-retry',
       message: { id: 'assistant-retry', role: 'assistant', content: 'Recovered answer.', created_at: '2026-12-19T00:00:00Z' },
     }) };
   render(<AssistantConversation api={api} />);
