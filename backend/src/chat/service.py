@@ -20,7 +20,7 @@ from __future__ import annotations
 import uuid
 import re
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from typing import Any, Dict, List, Optional, Protocol, runtime_checkable
 from dataclasses import dataclass, field
 
@@ -214,6 +214,7 @@ class ChatService:
         agent_execution: dict[str, Any] | None = None,
         response_message_id: str | None = None,
         user_message_id: str | None = None,
+        user_message_created_at: datetime | None = None,
         generation_status: str = "local_only",
     ) -> ChatResponse:
         records = records or []
@@ -237,6 +238,7 @@ class ChatService:
         return ChatResponse(
             conversation_id=conversation.id, message=assistant_msg,
             user_message_id=user_message_id,
+            user_message_created_at=user_message_created_at,
             knowledge_sources=assistant_msg.knowledge_sources,
             application_sources=assistant_msg.application_sources,
             generation_status=generation_status,
@@ -907,7 +909,7 @@ class ChatService:
                         return ChatResponse(
                             conversation_id=conv.id,
                             message=prior_assistant,
-                            user_message_id=user_msg.id,
+                            user_message_id=user_msg.id, user_message_created_at=user_msg.created_at,
                             knowledge_sources=prior_assistant.knowledge_sources,
                             application_sources=prior_assistant.application_sources,
                             is_escalated=prior_assistant.is_escalated,
@@ -919,7 +921,17 @@ class ChatService:
             else:
                 self._repository.add_message(user_msg)
 
+        user_timestamp = user_msg.created_at
+        if user_timestamp.tzinfo is None:
+            user_timestamp = user_timestamp.replace(tzinfo=timezone.utc)
+
+        now = max(
+            datetime.now(timezone.utc),
+            user_timestamp + timedelta(milliseconds=1),
+        )
+
         def persist_local_response(**values):
+            values.setdefault("user_message_created_at", user_msg.created_at)
             values.setdefault("response_message_id", assistant_message_id)
             values.setdefault("user_message_id", user_msg.id)
             return self._persist_local_response(**values)
@@ -1047,7 +1059,7 @@ class ChatService:
             return ChatResponse(
                 conversation_id=conv.id,
                 message=assistant_msg,
-                user_message_id=user_msg.id,
+                user_message_id=user_msg.id, user_message_created_at=user_msg.created_at,
                 is_escalated=True,
                 escalation_reason=escalation,
                 escalation_message=ESCALATION_RESPONSE,
@@ -1068,7 +1080,7 @@ class ChatService:
             self._repository.add_message(assistant_msg)
             return ChatResponse(
                 conversation_id=conv.id, message=assistant_msg,
-                user_message_id=user_msg.id,
+                user_message_id=user_msg.id, user_message_created_at=user_msg.created_at,
                 generation_status="local_only",
             )
 
@@ -1426,7 +1438,7 @@ class ChatService:
             self._repository.add_message(assistant_msg)
             return ChatResponse(
                 conversation_id=conv.id, message=assistant_msg,
-                user_message_id=user_msg.id,
+                user_message_id=user_msg.id, user_message_created_at=user_msg.created_at,
                 generation_status="unavailable",
             )
 
@@ -1448,7 +1460,7 @@ class ChatService:
             self._repository.add_message(assistant_msg)
             return ChatResponse(
                 conversation_id=conv.id, message=assistant_msg,
-                user_message_id=user_msg.id,
+                user_message_id=user_msg.id, user_message_created_at=user_msg.created_at,
                 generation_status="consent_required",
             )
 
@@ -1461,7 +1473,7 @@ class ChatService:
             )
             self._repository.add_message(assistant_msg)
             return ChatResponse(conversation_id=conv.id, message=assistant_msg,
-                                user_message_id=user_msg.id, generation_status="restricted")
+                                user_message_id=user_msg.id, user_message_created_at=user_msg.created_at, generation_status="restricted")
 
         if getattr(self._provider, "requires_external_processing_consent", False):
             gen_context = GenerationContext(
@@ -1486,7 +1498,7 @@ class ChatService:
                 self._repository.add_message(assistant_msg)
                 return ChatResponse(
                     conversation_id=conv.id, message=assistant_msg,
-                    user_message_id=user_msg.id,
+                    user_message_id=user_msg.id, user_message_created_at=user_msg.created_at,
                     generation_status="rate_limited" if rate_limited else "unavailable",
                 )
             assistant_msg = ChatMessage(
@@ -1499,7 +1511,7 @@ class ChatService:
             self._repository.add_message(assistant_msg)
             return ChatResponse(
                 conversation_id=conv.id, message=assistant_msg,
-                user_message_id=user_msg.id,
+                user_message_id=user_msg.id, user_message_created_at=user_msg.created_at,
                 is_escalated=result.is_escalated,
                 escalation_reason=result.escalation_reason,
                 generation_status="generated",
@@ -1588,7 +1600,7 @@ class ChatService:
                 self._repository.add_message(assistant_msg)
                 return ChatResponse(
                     conversation_id=conv.id, message=assistant_msg,
-                    user_message_id=user_msg.id,
+                    user_message_id=user_msg.id, user_message_created_at=user_msg.created_at,
                     generation_status="unavailable",
                 )
 
@@ -1631,7 +1643,7 @@ class ChatService:
             self._repository.add_message(assistant_msg)
             return ChatResponse(
                 conversation_id=conv.id, message=assistant_msg,
-                user_message_id=user_msg.id,
+                user_message_id=user_msg.id, user_message_created_at=user_msg.created_at,
                 generation_status="rate_limited" if rate_limited else "unavailable",
             )
         approved_source_ids = {source_id for source_id in source_ids if source_id}
@@ -1672,7 +1684,7 @@ class ChatService:
         return ChatResponse(
             conversation_id=conv.id,
             message=assistant_msg,
-            user_message_id=user_msg.id,
+            user_message_id=user_msg.id, user_message_created_at=user_msg.created_at,
             knowledge_sources=[
                 self._knowledge_source(e)
                 for e in knowledge_entries

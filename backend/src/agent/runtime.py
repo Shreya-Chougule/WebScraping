@@ -256,6 +256,60 @@ class AgentRuntime:
                 generation_status="restricted",
             )
         if explicit_workflow_preview(message):
+            if (
+                context is not None
+                and self.workflow_planner is not None
+                and re.search(r"\bqualif\w*\b", message, re.I)
+                and re.search(r"\bassign\w*\b", message, re.I)
+                and re.search(r"\b(outreach|draft)\w*\b", message, re.I)
+            ):
+                try:
+                    repository = getattr(self.execution_coordinator, "repository", None)
+                    workflow = self.workflow_planner.preview(
+                        message, context, self.policy,
+                        policy_repository=repository,
+                        selected_template_id="qualification-assignment-outreach",
+                    )
+                    steps = []
+                    lines = ["Preview only. No actions were executed and no workflow was started.", ""]
+                    for spec in workflow.steps:
+                        available = bool(spec.available and not spec.validation_error and not spec.missing_information)
+                        needs_approval = bool(spec.required_approval)
+                        description = (
+                            spec.availability_reason or "Required information is missing."
+                            if not available else
+                            "Requires authorized approval." if needs_approval else "Proposed only."
+                        )
+                        steps.append(ActionPlanStep(
+                            step_id=spec.step_key,
+                            action_id=spec.action_id,
+                            arguments=spec.arguments,
+                            depends_on=spec.depends_on,
+                            status=StepStatus.PROPOSED if available else StepStatus.UNAVAILABLE,
+                            policy=PolicyDecision(
+                                status=PolicyStatus.CONFIRMATION_REQUIRED if available and needs_approval else
+                                       PolicyStatus.PENDING if available else PolicyStatus.MISSING_DEPENDENCY,
+                                reason_code="explicit_preview_only",
+                                explanation=description[:400],
+                                requirements=spec.required_approval,
+                                allowed=False,
+                            ),
+                            missing_information=spec.missing_information,
+                            execution_result={"status": "not_executed"},
+                        ))
+                        dependencies = ", ".join(spec.depends_on) or "none"
+                        lines.append(f"- {spec.action_id}: {description} Dependencies: {dependencies}.")
+                    return AgentTurn(
+                        plan=AgentActionPlan(
+                            intent=IntentKind.MULTI_ACTION,
+                            status=PlanStatus.PROPOSED,
+                            steps=tuple(steps),
+                            planner="local",
+                        ),
+                        message="\n".join(lines),
+                    )
+                except Exception:
+                    self.logger.warning("Workflow preview unavailable")
             if local_plan is None or not local_plan.steps:
                 preview_plan = AgentActionPlan(
                     intent=IntentKind.AMBIGUOUS, status=PlanStatus.CLARIFICATION_REQUIRED,

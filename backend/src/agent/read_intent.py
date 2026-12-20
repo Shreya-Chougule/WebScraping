@@ -40,6 +40,18 @@ def protected_read_action(text):
     ):
         return "opportunities.search"
 
+    aggregate_report = bool(
+        re.search(r"\b(report|summary|summarize|counts?|breakdown|how many|statistics)\b", normalized, re.I)
+        and re.search(r"\b(qualification|evaluations?)\b", normalized, re.I)
+        and re.search(r"\b(opportunities|projects|leads|organization|organisation)\b", normalized, re.I)
+    )
+
+    if aggregate_report and (
+        explicit_read_only(normalized)
+        or not re.search(r"\b(evaluate|approve|reject|assign|execute|modify|delete|update|change|send)\b", normalized, re.I)
+    ):
+        return "analytics.business_summary"
+
     if (
         explicit_read_only(normalized)
         and re.search(r"\b(?:business pipeline|business performance|business summary)\b",
