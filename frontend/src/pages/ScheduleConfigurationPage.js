@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { LoadingState, StatusBanner } from '../components/FeedbackStates';
+import useBusinessDataRefresh from '../hooks/useBusinessDataRefresh';
 
 const DEFAULT_CONFIGURATION = { frequency: 'daily', time_of_day: '09:00', weekdays: [0, 1, 2, 3, 4], max_pages: 1 };
 
@@ -38,6 +39,7 @@ export default function ScheduleConfigurationPage({ api, currentUser }) {
   }, [api]);
 
   useEffect(() => { load(); }, [load]);
+  useBusinessDataRefresh(load, ['automation', 'scheduler']);
 
   const save = async (event) => {
     event.preventDefault();

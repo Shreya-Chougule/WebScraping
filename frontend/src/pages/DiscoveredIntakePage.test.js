@@ -1,5 +1,5 @@
 import React from 'react';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import DiscoveredIntakePage from './DiscoveredIntakePage';
 
 const rows = [
@@ -30,7 +30,7 @@ test('lists private intakes and filters relevance independently from qualificati
   expect(await screen.findByText('Build a web application')).toBeInTheDocument();
   expect(screen.getByText('PhD thesis assistance')).toBeInTheDocument();
   expect(screen.getByText('Python specialist')).toBeInTheDocument();
-  expect(screen.getAllByText('Not evaluated').filter((element) => element.tagName === 'DD')).toHaveLength(6);
+  expect(screen.getAllByText('not_evaluated').filter((element) => element.tagName === 'DD')).toHaveLength(6);
   expect(screen.getAllByText('Private review intake · not assignable')).toHaveLength(3);
 
   fireEvent.change(screen.getByLabelText('Company relevance'), { target: { value: 'irrelevant' } });
@@ -63,4 +63,38 @@ test('Admin manual intake uses the organization-scoped API and confirms persiste
     opportunities: [{ title: 'Manual listing', original_url: 'https://www.truelancer.com/freelance-project/manual-listing', description: 'A synthetic listing for manual intake testing.' }],
   });
   expect(api.get).toHaveBeenCalledTimes(2);
+});
+
+test('labels dynamically screened outcomes as unpersisted and keeps intake non-assignable', async () => {
+  const screenedRows = [
+    {
+      ...rows[0],
+      qualification_status: 'approved',
+      qualification_score: 84,
+      qualification_priority: 'high',
+      qualification_persistence_status: 'screened_not_persisted',
+    },
+    {
+      ...rows[2],
+      qualification_status: 'pending',
+      qualification_persistence_status: 'screened_not_persisted',
+      qualification_evaluation: {
+        qualification: { missing_evidence: ['client_quality'], preliminary_priority_bands: ['medium', 'high'] },
+        evidence_context: { preliminary_screening: { minimum_possible_score: 61, maximum_possible_score: 76 } },
+      },
+      preliminary_rank: 1,
+    },
+  ];
+  const api = { get: jest.fn().mockResolvedValue({ items: screenedRows }) };
+  render(<DiscoveredIntakePage api={api} currentUser={{ role: 'admin' }} />);
+
+  expect(await screen.findByText('Build a web application')).toBeInTheDocument();
+  expect(screen.getByText('approved (screening only)')).toBeInTheDocument();
+  expect(screen.getByText('84 (screening only)')).toBeInTheDocument();
+  const incompleteCard = screen.getByText('Python specialist').closest('article');
+  expect(within(incompleteCard).getByText('pending', { selector: 'dd' })).toBeInTheDocument();
+  expect(screen.getByText(/Evidence needed: client_quality/)).toBeInTheDocument();
+  expect(screen.getByText(/Possible score range: 61–76/)).toBeInTheDocument();
+  expect(screen.getByText(/#1 by known-evidence score floor/)).toBeInTheDocument();
+  expect(screen.getAllByText(/Private review intake.*not assignable/)).toHaveLength(2);
 });

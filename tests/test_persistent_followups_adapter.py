@@ -7,6 +7,9 @@ from backend.src.business_ops.persistent_followups import (
     PersistentFollowUpError,
     PersistentFollowUpRPCAdapter,
 )
+from backend.src.business_ops.persistent_business_repository import PersistentBusinessRepository
+from backend.src.business_ops.models import EscalationReason, EscalationRecord, EscalationSeverity, EscalationStatus
+from datetime import datetime, timezone
 
 
 ORG = "org-verified"
@@ -78,6 +81,8 @@ def test_reminder_ack_and_escalation_operations_use_tenant_bound_rpcs():
         reminder_type="due_follow_up", data={"title": "Reminder"}, idempotency_key="r-create",
     )
     adapter.acknowledge_reminder(context=context(), reminder_id="r1", idempotency_key="r-ack")
+    adapter.resolve_reminder(context=context(), reminder_id="r1", resolution="Done",
+                             idempotency_key="r-resolve")
     adapter.create_escalation(
         context=context(), escalation_id="e1", opportunity_id="o1", contact_id="c1",
         follow_up_id="f1", recipient_id=ACTOR, data={"severity": "high"}, idempotency_key="e-create",
@@ -88,10 +93,12 @@ def test_reminder_ack_and_escalation_operations_use_tenant_bound_rpcs():
     )
     assert [name for name, _ in client.calls] == [
         "create_business_reminder", "acknowledge_business_reminder",
+        "resolve_business_reminder",
         "create_business_escalation", "transition_business_escalation",
     ]
     assert all(args["p_organization_id"] == ORG and args["p_actor_id"] == ACTOR
                for _, args in client.calls)
+    assert client.calls[2][1]["p_resolution"] == "Done"
 
 
 @pytest.mark.parametrize("role", ["viewer", "team_manager"])
@@ -119,3 +126,37 @@ def test_database_failure_is_closed_without_echoing_database_error():
     with pytest.raises(PersistentFollowUpError, match="persistence is unavailable") as exc:
         adapter.acknowledge_reminder(context=context(), reminder_id="r1", idempotency_key="ack")
     assert "sensitive query details" not in str(exc.value)
+
+
+def test_persistent_escalation_resolution_sends_the_resolution_note_not_details():
+    now = datetime.now(timezone.utc)
+
+    class RPC:
+        def __init__(self):
+            self.arguments = None
+
+        def transition_escalation(self, **arguments):
+            self.arguments = arguments
+            return {
+                "id": "escalation-000001", "status": "resolved", "opportunity_id": "opportunity-000001",
+                "recipient_user_id": ACTOR, "data": {"reason": "client_response_attention", "severity": "medium"},
+                "created_at": now, "resolved_by": ACTOR, "resolved_at": now,
+                "resolution": "Human reviewed and recorded the outcome.",
+            }
+
+    repository = object.__new__(PersistentBusinessRepository)
+    repository.context = context()
+    repository.follow_up_rpcs = RPC()
+    repository._escalation_history = lambda _escalation: []
+    escalation = EscalationRecord(
+        id="escalation-000001", reason=EscalationReason.CLIENT_RESPONSE_ATTENTION,
+        severity=EscalationSeverity.MEDIUM, responsible_user_id=ACTOR,
+        project_id="opportunity-000001", details="Original escalation description",
+        status=EscalationStatus.RESOLVED, resolution="Human reviewed and recorded the outcome.",
+        created_at=now, updated_at=now,
+    )
+
+    saved = repository.update_escalation(escalation)
+    assert repository.follow_up_rpcs.arguments["action"] == "resolved"
+    assert repository.follow_up_rpcs.arguments["resolution"] == escalation.resolution
+    assert saved.resolution == escalation.resolution

@@ -10,6 +10,7 @@ routes, which remain gated pending hosted Task 2 validation.
 from dataclasses import dataclass
 from functools import wraps
 from inspect import signature
+import os
 from typing import Any
 
 from ..chat.repository import ContextBoundSupabaseChatRepository
@@ -31,6 +32,7 @@ from .template_service import TemplateService
 from .follow_up_service import FollowUpService
 from .deal_service import DealService
 from .proposal_service import ProposalService
+from .models import CommunicationChannel
 from .providers import (
     ContextualQualifiedOpportunityProvider,
     ContextualTeamProvider,
@@ -38,6 +40,7 @@ from .providers import (
     SupabaseBusinessDirectory,
     SupabasePricingCapabilityResolver,
     SupabaseQualifiedOpportunitySource,
+    configured_email_delivery_adapters,
 )
 from .notification_recipients import NotificationRecipientResolver
 from .notification_events import dispatch_resolved_notification
@@ -199,6 +202,7 @@ def build_persistent_business_operations(
     notification_dispatcher: Any,
     pricing_capability_resolver: Any,
     delivery_adapters: Any = None,
+    external_dispatch_enabled: bool = False,
 ):
     """Build the actual six-service graph on durable, organization-bound repositories.
 
@@ -219,6 +223,7 @@ def build_persistent_business_operations(
     communication = CommunicationService(
         repo, assignments, opportunity_provider, platform_capability_provider,
         templates, team_provider, delivery_adapters, context=ctx,
+        external_dispatch_enabled=external_dispatch_enabled,
     )
     follow_up = FollowUpService(
         repo, communication, opportunity_provider, delivery_adapters,
@@ -258,9 +263,9 @@ def build_configured_persistent_business_operations(
 ):
     """Build the production service graph from reviewed Supabase sources.
 
-    This constructor wires only durable, organization-bound providers. It
-    never starts jobs or supplies delivery adapters; outbound communication
-    therefore remains unavailable until a separate provider authorization.
+    This constructor wires durable, organization-bound providers. Email delivery
+    is supplied only when Resend is explicitly configured; a second feature gate
+    remains required before the communication service will dispatch anything.
     """
     ctx = require_context(context)
     directory = SupabaseBusinessDirectory(client)
@@ -286,6 +291,11 @@ def build_configured_persistent_business_operations(
         )
 
     pricing_capability_resolver = SupabasePricingCapabilityResolver(client, ctx)
+    delivery_adapters = configured_email_delivery_adapters()
+    external_dispatch_enabled = (
+        os.getenv("EXTERNAL_EMAIL_DISPATCH_ENABLED", "false").strip().casefold() == "true"
+        and CommunicationChannel.EMAIL in delivery_adapters
+    )
     return build_persistent_business_operations(
         client=client, context=ctx,
         team_provider=team_provider,
@@ -295,5 +305,6 @@ def build_configured_persistent_business_operations(
         recipient_resolver=recipient_resolver,
         notification_dispatcher=notification_dispatcher,
         pricing_capability_resolver=pricing_capability_resolver,
-        delivery_adapters={},
+        delivery_adapters=delivery_adapters,
+        external_dispatch_enabled=external_dispatch_enabled,
     )

@@ -409,6 +409,21 @@ def test_budget_without_currency_scope_effort_and_approved_commercial_rules_stay
     assert decision["qualification"]["status"] == "pending"
 
 
+def test_budget_facts_normalize_shorthand_and_ranges_without_fabricating_a_score():
+    decision = evaluate_opportunity(_project(budget="INR 50k–75k", currency="INR"), _config())
+    assert decision["evidence_context"]["budget_facts"] == {
+        "status": "available", "amount": [50000, 75000], "currency": "INR",
+    }
+    assert decision["criteria"]["commercial_potential"]["score"] is None
+
+
+def test_budget_facts_do_not_treat_a_negative_amount_as_positive_evidence():
+    decision = evaluate_opportunity(_project(budget="-5,000", currency="INR"), _config())
+    assert decision["evidence_context"]["budget_facts"]["status"] == "non_positive"
+    assert decision["evidence_context"]["budget_facts"]["amount"] == [-5000]
+    assert decision["criteria"]["commercial_potential"]["score"] == 0
+
+
 def test_commercially_weak_but_relevant_project_can_receive_a_valid_rejection():
     project = _project()
     missing = evaluate_opportunity(project, _config())["qualification"]["missing_evidence"]

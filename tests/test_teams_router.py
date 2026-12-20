@@ -28,6 +28,7 @@ from backend.auth import CurrentUser, get_current_user, require_authenticated
 import backend.src.teams.router as teams_router_module
 from backend.src.teams.router import router as teams_router
 from backend.src.business_ops.context import TrustedBusinessContext
+from backend.organization_membership import SupabaseOrganizationMembershipRepository
 
 
 def _user(
@@ -193,7 +194,7 @@ def test_admin_role_change_uses_audited_membership_repository(monkeypatch):
     assert calls[0]["membership_id"] == "target-membership"
 
 
-def test_team_manager_invitation_is_rejected_until_team_assignment_exists(monkeypatch):
+def test_team_manager_invitation_requires_reviewed_gate_and_team_scope(monkeypatch):
     admin = TrustedBusinessContext(
         user_id="admin-id", organization_id="org-1", membership_id="membership-1",
         role="admin", team_ids=frozenset(), organization_team_ids=frozenset(),
@@ -208,7 +209,86 @@ def test_team_manager_invitation_is_rejected_until_team_assignment_exists(monkey
         json={"email": "manager@example.test", "role": "team_manager"},
     )
     assert response.status_code == 409
-    assert response.json()["detail"] == "Team Manager invitations are unavailable until an approved team assignment workflow exists."
+    assert response.json()["detail"] == "Team Manager invitations are paused until the reviewed database migration is activated."
+
+
+def test_enabled_team_manager_invitation_binds_team_and_persists_only_digest(monkeypatch):
+    admin = TrustedBusinessContext(
+        user_id="admin-id", organization_id="org-1", membership_id="membership-1",
+        role="admin", team_ids=frozenset(), organization_team_ids=frozenset(),
+    )
+    calls = []
+
+    class FakeRepository:
+        def create_invitation(self, **kwargs):
+            calls.append(kwargs)
+            return "invitation-id"
+
+    monkeypatch.setenv("TEAM_MANAGER_INVITATION_WORKFLOW_ENABLED", "true")
+    monkeypatch.setattr(teams_router_module, "_membership_repository", lambda: FakeRepository())
+    app = FastAPI()
+    app.include_router(teams_router)
+    app.dependency_overrides[teams_router_module._get_trusted_context] = lambda: admin
+    client = TestClient(app)
+
+    missing_team = client.post("/teams/invitations", json={
+        "email": "manager@example.test", "role": "team_manager",
+    })
+    assert missing_team.status_code == 422
+    assert calls == []
+
+    response = client.post("/teams/invitations", json={
+        "email": "Manager@Example.test", "role": "team_manager",
+        "team_id": "12345678-1234-4234-8234-123456789abc",
+    })
+    assert response.status_code == 201
+    body = response.json()
+    assert body["team_id"] == "12345678-1234-4234-8234-123456789abc"
+    assert calls[0]["team_id"] == body["team_id"]
+    assert calls[0]["role"] == "team_manager"
+    assert calls[0]["token_digest"] == hashlib.sha256(body["invitation_token"].encode("ascii")).hexdigest()
+    assert body["invitation_token"] not in calls[0]["token_digest"]
+
+
+def test_invitation_repository_selects_scoped_team_rpc_and_acceptance_version(monkeypatch):
+    admin = TrustedBusinessContext(
+        user_id="admin-id", organization_id="org-1", membership_id="membership-1",
+        role="admin", team_ids=frozenset(), organization_team_ids=frozenset(),
+    )
+    class FakeSupabaseClient:
+        def table(self, _name):
+            raise AssertionError("Repository RPC assertions must not perform a direct table query.")
+
+    repository = SupabaseOrganizationMembershipRepository(FakeSupabaseClient())
+    calls = []
+    monkeypatch.setattr(repository, "_rpc", lambda name, params: calls.append((name, params)) or "invitation-id")
+    monkeypatch.setenv("TEAM_MANAGER_INVITATION_WORKFLOW_ENABLED", "true")
+
+    repository.create_invitation(
+        context=admin, email="manager@example.test", role="team_manager",
+        token_digest="a" * 64, expires_at="2030-01-01T00:00:00+00:00",
+        team_id="team-a", correlation_id="request-1",
+    )
+    assert calls[-1][0] == "create_organization_team_manager_invitation"
+    assert calls[-1][1]["p_team_id"] == "team-a"
+    assert "p_role" not in calls[-1][1]
+
+    repository.create_invitation(
+        context=admin, email="viewer@example.test", role="viewer",
+        token_digest="b" * 64, expires_at="2030-01-01T00:00:00+00:00",
+        correlation_id="request-2",
+    )
+    assert calls[-1][0] == "create_organization_invitation"
+    assert calls[-1][1]["p_role"] == "viewer"
+    assert "p_team_id" not in calls[-1][1]
+
+    repository._rpc = lambda name, params: calls.append((name, params)) or "membership-id"
+    monkeypatch.setenv("TEAM_MANAGER_INVITATION_WORKFLOW_ENABLED", "false")
+    repository.accept_invitation(token_digest="c" * 64, auth_user_id="user-id")
+    assert calls[-1][0] == "accept_organization_invitation"
+    monkeypatch.setenv("TEAM_MANAGER_INVITATION_WORKFLOW_ENABLED", "true")
+    repository.accept_invitation(token_digest="d" * 64, auth_user_id="user-id")
+    assert calls[-1][0] == "accept_organization_invitation_with_team_assignment"
 
 
 def test_admin_cannot_promote_employee_to_unassigned_team_manager(monkeypatch):
@@ -247,9 +327,10 @@ def test_admin_workforce_read_and_update_are_organization_scoped(monkeypatch):
     calls = []
 
     class FakeRepository:
-        def workforce_settings(self, organization_id, user_ids):
+        def workforce_settings(self, organization_id, user_ids, *, include_skills=False):
             assert organization_id == "org-1"
             assert user_ids == ["employee-id"]
+            assert include_skills is False
             return [{"organization_id": "org-1", "user_id": "employee-id", "availability": "available", "capacity": 4, "current_workload": 2}]
 
         def set_workforce_settings(self, **kwargs):
@@ -269,6 +350,98 @@ def test_admin_workforce_read_and_update_are_organization_scoped(monkeypatch):
     assert updated.json()["capacity"] == 3
     assert calls[0]["context"].organization_id == "org-1"
     assert calls[0]["user_id"] == "employee-id"
+
+
+def test_admin_skill_profile_update_requires_migration_gate_and_uses_audited_rpc(monkeypatch):
+    admin = TrustedBusinessContext(
+        user_id="admin-id", organization_id="org-1", membership_id="membership-1",
+        role="admin", team_ids=frozenset(), organization_team_ids=frozenset(),
+    )
+    calls = []
+
+    class FakeRepository:
+        def set_workforce_profile(self, **kwargs):
+            calls.append(kwargs)
+            return {"organization_id": "org-1", "user_id": "employee-id",
+                    "availability": "available", "capacity": 4,
+                    "current_workload": 1, "skills": ["Python", "React"]}
+
+    app = FastAPI()
+    app.include_router(teams_router)
+    app.dependency_overrides[teams_router_module._get_trusted_context] = lambda: admin
+    monkeypatch.setattr(teams_router_module, "_membership_repository", lambda: FakeRepository())
+    client = TestClient(app)
+
+    disabled = client.put("/teams/workforce/employee-id", json={
+        "availability": "available", "capacity": 4, "skills": ["Python"]
+    })
+    assert disabled.status_code == 503
+    assert calls == []
+
+    monkeypatch.setenv("WORKFORCE_SKILLS_ENABLED", "true")
+    monkeypatch.setattr("backend.organization_membership.list_organization_memberships", lambda *_: [
+        {"user_id": "employee-id", "role": "employee", "status": "active",
+         "email": "employee@example.test", "full_name": "Employee"}
+    ])
+    enabled = client.put("/teams/workforce/employee-id", json={
+        "availability": "available", "capacity": 4,
+        "skills": [" Python ", "python", "React"],
+    })
+    assert enabled.status_code == 200
+    assert enabled.json()["skills"] == ["Python", "React"]
+    assert calls[0]["context"].user_id == "admin-id"
+    assert calls[0]["skills"] == ["Python", "React"]
+
+
+def test_team_manager_workforce_is_served_only_by_managed_scope_rpc(monkeypatch):
+    manager = TrustedBusinessContext(
+        user_id="manager-id", organization_id="org-1", membership_id="membership-manager",
+        role="team_manager", team_ids=frozenset({"team-a"}), organization_team_ids=frozenset(),
+    )
+    rows = [{"organization_id": "org-1", "user_id": "employee-a", "email": "a@example.test",
+             "full_name": "A", "availability": "available", "capacity": 4,
+             "current_workload": 1, "skills": ["Python"]}]
+    calls = []
+
+    class FakeRepository:
+        def workforce_directory(self, context):
+            assert context == manager
+            return rows
+
+        def set_workforce_profile(self, **kwargs):
+            calls.append(kwargs)
+            return {**rows[0], "availability": kwargs["availability"], "capacity": kwargs["capacity"]}
+
+    monkeypatch.setenv("WORKFORCE_SKILLS_ENABLED", "true")
+    monkeypatch.setattr(teams_router_module, "_membership_repository", lambda: FakeRepository())
+    app = FastAPI()
+    app.include_router(teams_router)
+    app.dependency_overrides[teams_router_module._get_trusted_context] = lambda: manager
+    client = TestClient(app)
+
+    listed = client.get("/teams/workforce")
+    assert listed.status_code == 200
+    assert [row["user_id"] for row in listed.json()] == ["employee-a"]
+    assert listed.json()[0]["skills_enabled"] is True
+
+    updated = client.put("/teams/workforce/employee-a", json={
+        "availability": "unavailable", "capacity": 4,
+    })
+    assert updated.status_code == 200
+    assert calls[0]["context"] == manager
+    assert calls[0]["skills"] is None
+
+
+def test_viewer_is_denied_workforce_before_repository_creation(monkeypatch):
+    viewer = TrustedBusinessContext(
+        user_id="viewer-id", organization_id="org-1", membership_id="membership-viewer",
+        role="viewer", team_ids=frozenset(), organization_team_ids=frozenset(),
+    )
+    monkeypatch.setattr(teams_router_module, "_membership_repository", lambda: pytest.fail("repository must not be created"))
+    app = FastAPI()
+    app.include_router(teams_router)
+    app.dependency_overrides[teams_router_module._get_trusted_context] = lambda: viewer
+    assert TestClient(app).get("/teams/workforce").status_code == 403
 
 
 # ---------------------------------------------------------------------------

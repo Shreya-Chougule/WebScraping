@@ -12,7 +12,7 @@ ScrapeScout combines permitted freelance-opportunity discovery with an organizat
 
 ## Technology and architecture
 
-React frontend, FastAPI/Python backend, and Supabase Auth/PostgreSQL persistence. Production authentication uses Supabase-issued access tokens and active organization membership. The backend remains the authorization boundary; service-role access requires explicit tenant scoping. Routes with unresolved provider authorization or external side effects stay gated.
+React frontend, FastAPI/Python backend, and Supabase Auth/PostgreSQL persistence. Production authentication uses Supabase-issued access tokens and active organization membership. The backend remains the authorization boundary; service-role access requires explicit tenant scoping. The owner has authorized bounded public Truelancer listing retrieval through ScraperAPI; the Admin route still requires its server gate and provider configuration. External message delivery and unattended scheduling remain independently gated.
 
 ## Local setup
 
@@ -40,11 +40,11 @@ The demo uses synthetic users and process-local data, binds the backend to loopb
 
 ## Current limitations
 
-Tasks 1 and 2 are reported complete: the approved hosted migrations and tenant-scoped persistence are in place. Task 3's provider, parser, fetch-first discovery, and hosted synthetic persistence paths have been validated. The owner reports one successful ScraperAPI retrieval from Truelancer that returned 15 listings; this is a single observed request, not evidence of unrestricted access or durable availability. Earlier direct HTTP retrieval returned 429 and is not evidence that ScraperAPI failed. Production discovery remains gated pending target-specific provider/platform clarification (support ticket #52479528542). Qualification API writes remain disabled in production; migrations 14 and 15 and their hosted postconditions have been reported verified. Full Supabase platform recovery remains unverified.
+Tasks 1 and 2 are reported complete: the approved hosted migrations and tenant-scoped persistence are in place. Task 3's provider, parser, fetch-first discovery, and hosted synthetic persistence paths have been validated. The owner reports one successful ScraperAPI retrieval from Truelancer that returned 15 listings; this is one observed request, not evidence of unrestricted access or durable availability. An earlier direct HTTP 429 was from a different retrieval path and did not indicate ScraperAPI failure. On 2026-12-18 the owner confirmed that bounded public listing retrieval through ScraperAPI is permitted. Local integrated configuration and the Render Blueprint enable the Admin discovery route, which still requires provider credentials, Supabase persistence, the approved RPCs, and an authenticated Admin. The deployed Render environment and live route were not verified in this pass. The qualification write route is enabled in local and Blueprint configuration following reported migration 14/15 postconditions, but the deployed gate and real organization's rubric were not changed or verified. Full Supabase platform recovery remains unverified.
 
-### Tasks 4 and 5 integration checkpoint (December 10, 2026)
+### Historical Tasks 4 and 5 integration checkpoint (December 10, 2026; superseded below)
 
-The authenticated frontend now uses tenant-scoped backend data for qualification, assignments, team membership/directory, notifications, projects/analytics/exports, assistant history, Knowledge Base, and the existing business-operation modules. Production UI paths do not fall back to demo records. Controls that would send a message, run a scheduler, initiate live discovery, or write qualification without the production feature gate remain disabled. Team membership/invitation/role/availability mutations are not available through the approved API contract; platform outcome metrics remain unavailable without the event ledger. These are integration limitations, not claims of hosted browser validation. See the [frontend/backend integration reference](README/frontend-backend-integration-reference.md) for route and capability details.
+At that checkpoint, several controls and write APIs were unavailable. It is historical and is superseded by the Batch I status below and the current [frontend/backend integration reference](README/frontend-backend-integration-reference.md). Current local/Blueprint discovery and qualification route flags are enabled; hosted runtime readiness, persistent worker activation, and external message delivery remain separate prerequisites.
 
 ## Team
 
@@ -54,5 +54,6 @@ Four-member workstreams cover backend/security integration, React frontend, plat
 
 - [Project Roadmap](README/PROJECT_ROADMAP.md)
 - [Technical Documentation](README/TECHNICAL_DOCUMENTATION.md)
+- [AI Assistant module-to-action coverage](README/AI_ASSISTANT_MODULE_COVERAGE.md)
 - [Requirement Analysis](README/REQUIREMENT_ANALYSIS.md)
 - [Team Contributions](README/TEAM_CONTRIBUTIONS.md)

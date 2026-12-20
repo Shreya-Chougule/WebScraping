@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { EmptyState, LoadingState, StatusBanner } from '../components/FeedbackStates';
 import { expectArrayResponse, expectNotificationList } from '../services/responseValidation';
+import useBusinessDataRefresh from '../hooks/useBusinessDataRefresh';
 
 const TYPE_BADGE_MAP = {
   info: 'badge-info',
@@ -79,6 +80,7 @@ export default function NotificationsPage({
   useEffect(() => {
     loadNotifications();
   }, [loadNotifications]);
+  useBusinessDataRefresh(loadNotifications, ['notifications', 'communications', 'followups', 'deals', 'proposals', 'assignments', 'dashboard']);
 
   useEffect(() => {
     if (!isAdmin || !demoMode) {
@@ -185,7 +187,7 @@ export default function NotificationsPage({
   };
 
   return (
-    <div className="scheduler-layout">
+    <div className={`scheduler-layout notifications-page${demoMode ? ' with-composer' : ''}`}>
       {demoMode && <aside className="panel" aria-label="Broadcast Composer">
         <div className="panel-header">
           <h3 className="panel-title">Broadcast Notification</h3>

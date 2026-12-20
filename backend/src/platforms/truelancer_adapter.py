@@ -41,6 +41,10 @@ def build_truelancer_profile() -> PlatformProfile:
             send_follow_ups=CapabilitySupport.MANUAL_ONLY,
         ),
         compliance=PlatformCompliancePolicy(
+            # The project owner has explicitly authorized bounded public
+            # listing retrieval through the existing ScraperAPI integration.
+            # Runtime configuration still gates activation, and any access
+            # denial/checkpoint stops the run without direct-fetch fallback.
             allows_automated_discovery=True,
             respects_robots_txt=True,
             requires_official_api_for_outreach=True,
@@ -48,9 +52,10 @@ def build_truelancer_profile() -> PlatformProfile:
             prohibits_captcha_bypass=True,
             rate_limit_seconds=1.0,
             notes=(
-                "Public project discovery requires explicitly configured ScraperAPI. "
-                "Direct HTTP fallback is disabled. Requests stop on redirects, "
-                "rate limits, checkpoints, or other access restrictions. Client "
+                "Owner-authorized public listing retrieval uses ScraperAPI only. "
+                "The server feature flag and provider configuration remain "
+                "required. Stop on rate limits, access denials, redirects, or "
+                "checkpoints; direct HTTP fallback is disabled. Client "
                 "messaging and proposal submission remain manual workflows."
             ),
         ),
@@ -102,12 +107,16 @@ class TruelancerAdapter(BasePlatformAdapter):
         # adapter requires ScraperAPI and never retries through direct HTTP.
         if fetcher is None:
             if os.getenv("TRUELANCER_AUTOMATED_DISCOVERY_ENABLED", "false").strip().lower() != "true":
-                raise ScraperAPIConfigError("Truelancer automated discovery is disabled because target-platform permission is unconfirmed.")
+                raise ScraperAPIConfigError("Truelancer automated discovery is disabled by server configuration.")
             selected_provider = (provider or os.getenv("SCRAPING_PROVIDER", "")).strip().lower()
             if selected_provider not in {"scraperapi", "scraper_api", "scraper-api"}:
                 raise ScraperAPIConfigError("Truelancer discovery requires SCRAPING_PROVIDER=scraperapi.")
             if not scraperapi_key and not os.getenv("SCRAPER_API_KEY"):
                 raise ScraperAPIConfigError("The configured Truelancer discovery provider is unavailable.")
+            if not self.profile.compliance.allows_automated_discovery:
+                raise ScraperAPIConfigError(
+                    "Truelancer automated discovery is not enabled in the platform policy."
+                )
             provider = "scraperapi"
 
         resolved_url = (start_url or DEFAULT_TRUELANCER_START_URL).strip()

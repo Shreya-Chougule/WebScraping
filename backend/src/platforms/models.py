@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from src.extraction_schema import ExtractedProject
 
@@ -257,6 +257,26 @@ class AutomatedDiscoveryRequest(BaseModel):
 
     query: str = Field(default="software developer", min_length=2, max_length=120)
     max_pages: int = Field(default=1, ge=1, le=3)
+    project_category: Literal[
+        "website", "web_application", "mobile_application", "software", "saas",
+        "ai_ml", "automation", "api_integration", "ui_ux",
+    ] | None = None
+    technology: str | None = Field(default=None, min_length=1, max_length=80)
+    minimum_budget: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    minimum_budget_inclusive: bool = True
+    maximum_budget: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    maximum_budget_inclusive: bool = True
+    budget_currency: str | None = Field(default=None, pattern=r"^[A-Za-z]{3}$")
+
+    @model_validator(mode="after")
+    def validate_filter_bounds(self):
+        if ((self.minimum_budget is not None or self.maximum_budget is not None)
+                and self.budget_currency is None):
+            raise ValueError("A currency code is required for numeric budget filters.")
+        if (self.minimum_budget is not None and self.maximum_budget is not None
+                and self.minimum_budget > self.maximum_budget):
+            raise ValueError("The minimum budget cannot exceed the maximum budget.")
+        return self
 
 
 class ManualIntakeLinkRequest(BaseModel):

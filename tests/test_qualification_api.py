@@ -123,7 +123,10 @@ def test_viewer_cannot_read_private_intakes_or_qualification_configuration():
 def test_admin_lists_private_intakes_and_config_is_org_scoped():
     client, repo = _client()
     assert client.get("/platforms/intakes").json()["items"][0]["organization_id"] == ORG
-    assert client.get("/platforms/qualification/config").json() == {"configuration": None}
+    assert client.get("/platforms/qualification/config").json() == {
+        "configuration": None,
+        "configuration_write_available": False,
+    }
 
 
 def test_admin_canonical_review_and_link_are_scoped_and_idempotent():

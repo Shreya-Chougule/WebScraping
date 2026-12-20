@@ -1,10 +1,17 @@
 import React from 'react';
 
 function inlineParts(text, keyPrefix) {
-  const pattern = /(\*\*[^*]+\*\*|`[^`]+`|\*[^*]+\*)/g;
+  const pattern = /(\[[^\]]+\]\([^)]+\)|\*\*[^*]+\*\*|`[^`]+`|\*[^*]+\*)/g;
   const parts = String(text || '').split(pattern).filter(Boolean);
   return parts.map((part, index) => {
     const key = `${keyPrefix}-${index}`;
+    const link = part.match(/^\[([^\]]+)\]\(([^)]+)\)$/);
+    if (link) {
+      const href = link[2].trim();
+      const allowed = /^\/(?:dashboard|exports|notifications|projects(?:\/(?:all|qualified|assignments|communications|follow-ups|deals|proposals|discovery|intake|sources|activity))?|settings\/(?:automation|team|knowledge))(?:[?#][^\s]*)?$/.test(href)
+        && !href.startsWith('//');
+      return allowed ? <a key={key} href={href}>{link[1]}</a> : part;
+    }
     if (part.startsWith('**') && part.endsWith('**')) return <strong key={key}>{part.slice(2, -2)}</strong>;
     if (part.startsWith('`') && part.endsWith('`')) return <code key={key}>{part.slice(1, -1)}</code>;
     if (part.startsWith('*') && part.endsWith('*')) return <em key={key}>{part.slice(1, -1)}</em>;

@@ -12,6 +12,7 @@ Enforces:
 """
 
 from datetime import datetime, timezone
+import re
 import threading
 from typing import List, Optional
 import uuid
@@ -28,6 +29,8 @@ from .models import (
     AssignmentListResponse,
     AssignmentMode,
     AssignmentRecord,
+    AssignmentRecommendationCandidate,
+    AssignmentRecommendationResponse,
     AssignmentStatus,
     AvailabilityStatus,
     QualifiedOpportunityInfo,
@@ -235,7 +238,13 @@ class AssignmentService:
 
         return member
 
-    def _select_round_robin_candidate(self) -> Optional[TeamMemberInfo]:
+    @staticmethod
+    def _skill_key(value: str) -> str:
+        return re.sub(r"\s+", " ", value.casefold()).strip()
+
+    def _select_round_robin_candidate(
+        self, required_skills: Optional[list[str]] = None
+    ) -> Optional[TeamMemberInfo]:
         members = self.team_provider.list_members()
         if not members:
             return None
@@ -250,10 +259,120 @@ class AssignmentService:
 
         ordered_ring = members[start_idx:] + members[:start_idx]
         for candidate in ordered_ring:
-            if candidate.is_available_for_auto_assignment:
-                return candidate
+            if not candidate.is_available_for_auto_assignment:
+                continue
+            if required_skills:
+                # Automatic skill-aware assignment is permitted only when the
+                # complete, recorded requirement set is covered by verified
+                # employee skills. Missing evidence never counts as a match.
+                if candidate.skills is None:
+                    continue
+                available_skills = {self._skill_key(skill) for skill in candidate.skills}
+                if not {self._skill_key(skill) for skill in required_skills}.issubset(available_skills):
+                    continue
+            return candidate
 
         return None
+
+    def recommend_assignees(self, project_id: str) -> AssignmentRecommendationResponse:
+        """Rank eligible employees from recorded skills and workload evidence.
+
+        Skill fit is explicitly unknown if the project has no recorded
+        requirements or the employee's skill profile has not been configured.
+        No inferred skills or suitability scores are returned.
+        """
+        self._authorize(mutation=False)
+        opportunity = self._require_qualified_opportunity(project_id)
+        required = list(dict.fromkeys(
+            value.strip() for value in opportunity.required_technologies
+            if isinstance(value, str) and value.strip()
+        ))
+        members = self.team_provider.list_members()
+        eligible = [member for member in members if member.is_available_for_auto_assignment]
+        if not eligible:
+            return AssignmentRecommendationResponse(
+                opportunity_id=project_id,
+                required_skills=required,
+                status="no_eligible_employee",
+                explanation="No employee is currently eligible, available, and within configured capacity.",
+            )
+
+        candidates = []
+        for member in eligible:
+            if not required or member.skills is None:
+                candidates.append(AssignmentRecommendationCandidate(
+                    employee_id=member.id,
+                    employee_name=member.name,
+                    availability=member.availability,
+                    current_workload=member.current_workload,
+                    capacity=member.max_workload,
+                    skill_fit="unknown",
+                    explanation=(
+                        "Skill fit is unknown because project requirements are not recorded."
+                        if not required else
+                        "Skill fit is unknown because this employee has no verified skill profile."
+                    ),
+                ))
+                continue
+
+            available = {self._skill_key(skill): skill for skill in member.skills}
+            matched = [skill for skill in required if self._skill_key(skill) in available]
+            missing = [skill for skill in required if self._skill_key(skill) not in available]
+            percent = round(100 * len(matched) / len(required), 2)
+            fit = "matched" if not missing else ("partial" if matched else "no_match")
+            candidates.append(AssignmentRecommendationCandidate(
+                employee_id=member.id,
+                employee_name=member.name,
+                availability=member.availability,
+                current_workload=member.current_workload,
+                capacity=member.max_workload,
+                skill_fit=fit,
+                matched_skills=matched,
+                missing_skills=missing,
+                skill_match_percent=percent,
+                explanation=(
+                    "Verified profile covers all recorded project requirements."
+                    if fit == "matched" else
+                    "Verified profile covers some, but not all, recorded project requirements."
+                    if fit == "partial" else
+                    "No recorded project requirement matches this verified skill profile."
+                ),
+            ))
+
+        candidates.sort(key=lambda candidate: (
+            0 if candidate.skill_fit == "matched" else
+            1 if candidate.skill_fit == "partial" else
+            2 if candidate.skill_fit == "unknown" else 3,
+            -(candidate.skill_match_percent or 0),
+            candidate.current_workload / max(candidate.capacity, 1),
+            candidate.current_workload,
+            candidate.employee_name.casefold(),
+        ))
+        if required and all(member.skills is None for member in eligible):
+            return AssignmentRecommendationResponse(
+                opportunity_id=project_id,
+                required_skills=required,
+                status="insufficient_skill_evidence",
+                candidates=candidates,
+                explanation="Employee skill profiles are not configured, so a suitability recommendation cannot be made.",
+            )
+        status_value = "recommended" if any(c.skill_fit == "matched" for c in candidates) else (
+            "insufficient_skill_evidence" if any(c.skill_fit == "unknown" for c in candidates) else "no_verified_match"
+        )
+        explanation = (
+            "Candidates are ranked by complete skill coverage, workload, and capacity."
+            if required else
+            "Project requirements are missing; candidates are ordered by workload only and no skill-fit recommendation is made."
+        )
+        if required and status_value == "no_verified_match":
+            explanation = "No currently available employee has a complete verified match for the recorded project requirements. Review partial matches or update skill profiles before automatic assignment."
+        return AssignmentRecommendationResponse(
+            opportunity_id=project_id,
+            required_skills=required,
+            status=status_value,
+            candidates=candidates,
+            explanation=explanation,
+        )
 
     def _record_history(
         self,
@@ -389,7 +508,7 @@ class AssignmentService:
         actor_name = self._actor_name(actor_name)
         self._authorize(mutation=True)
         with self._lock:
-            self._require_qualified_opportunity(project_id)
+            opportunity = self._require_qualified_opportunity(project_id)
             current = self.repository.get_current_assignment(project_id)
             self._require_existing_team_scope(current)
             if current is not None and current.status == AssignmentStatus.ACTIVE:
@@ -398,10 +517,18 @@ class AssignmentService:
                     f"('{current.assigned_to}')."
                 )
 
-            selected = self._select_round_robin_candidate()
+            required_skills = [
+                value.strip() for value in opportunity.required_technologies
+                if isinstance(value, str) and value.strip()
+            ]
+            selected = self._select_round_robin_candidate(required_skills or None)
             now = datetime.now(timezone.utc)
 
             if selected is None:
+                if self.context is not None and self.context.role == "team_manager":
+                    raise AssigneeUnavailableError(
+                        "No employee in the managed-team scope is available with capacity and the required skill evidence; an organization-wide queue entry requires Admin authority."
+                    )
                 if current is not None and current.status == AssignmentStatus.QUEUED:
                     raise DuplicateAssignmentError(
                         f"Opportunity '{project_id}' is already in the shared assignment queue."
@@ -417,7 +544,11 @@ class AssignmentService:
                     assignment_mode=AssignmentMode.SHARED_QUEUE,
                     status=AssignmentStatus.QUEUED,
                     is_current=True,
-                    reason=reason or "No eligible available team member; placed in shared queue.",
+                    reason=reason or (
+                        "No available employee has a verified complete match for the recorded project requirements; placed in shared queue for manual review."
+                        if required_skills else
+                        "No eligible available team member; placed in shared queue."
+                    ),
                     assigned_at=now,
                 )
                 try:
@@ -454,7 +585,11 @@ class AssignmentService:
                 assignment_mode=AssignmentMode.ROUND_ROBIN,
                 status=AssignmentStatus.ACTIVE,
                 is_current=True,
-                reason=reason or "Assigned automatically via round-robin.",
+                reason=reason or (
+                    "Assigned automatically; verified employee skills cover all recorded project requirements."
+                    if required_skills else
+                    "Assigned under the existing availability and workload policy; skill fit was not assessed because project requirements were not recorded."
+                ),
                 assigned_at=now,
             )
 

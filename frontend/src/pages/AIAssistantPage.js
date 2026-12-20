@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import AssistantConversation from '../components/AssistantConversation';
 import { friendlyConversationError } from '../components/assistantErrors';
+import { mergeConversationMessages } from '../components/conversationHistory';
 
 function mapSavedMessage(message) {
   return {
@@ -16,10 +17,20 @@ export default function AIAssistantPage({ api, demoMode = false, currentUser }) 
   const [conversations, setConversations] = useState([]);
   const [activeId, setActiveId] = useState('');
   const [historyError, setHistoryError] = useState('');
+  const [historySearch, setHistorySearch] = useState('');
+  const [historyCollapsed, setHistoryCollapsed] = useState(false);
+  const [fullScreen, setFullScreen] = useState(false);
   const activeConversation = conversations.find((conversation) => conversation.id === activeId) || conversations[0];
   const [historyLoading, setHistoryLoading] = useState(true);
   const [providerStatus, setProviderStatus] = useState(null);
   const readOnly = currentUser?.role === 'viewer';
+
+  useEffect(() => {
+    if (!fullScreen) return undefined;
+    const closeOnEscape = (event) => { if (event.key === 'Escape') setFullScreen(false); };
+    window.addEventListener('keydown', closeOnEscape);
+    return () => window.removeEventListener('keydown', closeOnEscape);
+  }, [fullScreen]);
 
   useEffect(() => {
     if (demoMode) { setProviderStatus({ can_send: true, generation_available: false }); return undefined; }
@@ -37,6 +48,9 @@ export default function AIAssistantPage({ api, demoMode = false, currentUser }) 
       const saved = (response.conversations || []).map((conversation) => ({
         id: conversation.id, serverId: conversation.id,
         title: conversation.title || 'Saved conversation', messages: [],
+        createdAt: conversation.created_at || null,
+        updatedAt: conversation.updated_at || null,
+        messageCount: Number.isInteger(conversation.message_count) ? conversation.message_count : null,
       }));
       // A user may start a local conversation while history is still loading.
       // Merge the late response instead of erasing that active conversation.
@@ -63,7 +77,8 @@ export default function AIAssistantPage({ api, demoMode = false, currentUser }) 
         knowledgeSources: message.knowledge_sources || [],
         applicationSources: message.application_sources || [],
       }));
-      setConversations((current) => current.map((conversation) => conversation.id === activeId ? { ...conversation, messages } : conversation));
+      setConversations((current) => current.map((conversation) => conversation.id === activeId
+        ? { ...conversation, messages: mergeConversationMessages(conversation.messages, messages) } : conversation));
     }).catch((error) => {
       if (!cancelled) setHistoryError(friendlyConversationError(error, 'detail'));
     });
@@ -80,13 +95,21 @@ export default function AIAssistantPage({ api, demoMode = false, currentUser }) 
         const record = {
           id: conversationId,
           serverId: conversationId,
-          title: response.conversation?.title || 'Saved conversation',
+          // A rename event carries the just-confirmed server title. The detail
+          // read can race with a replica/cache and return the previous title.
+          title: typeof event.detail?.title === 'string'
+            ? event.detail.title
+            : response.conversation?.title || 'Saved conversation',
           messages: (response.messages || []).map(mapSavedMessage),
+        createdAt: response.conversation?.created_at || null,
+        updatedAt: response.conversation?.updated_at || null,
+        messageCount: Array.isArray(response.messages) ? response.messages.length : null,
         };
         setConversations((current) => {
           const index = current.findIndex((item) => item.id === conversationId || item.serverId === conversationId);
           if (index < 0) return [record, ...current];
-          return current.map((item, itemIndex) => itemIndex === index ? record : item);
+          return current.map((item, itemIndex) => itemIndex === index
+            ? { ...record, messages: mergeConversationMessages(item.messages, record.messages) } : item);
         });
       } catch (error) {
         setHistoryError(friendlyConversationError(error, 'detail'));
@@ -98,9 +121,52 @@ export default function AIAssistantPage({ api, demoMode = false, currentUser }) 
 
   const createConversation = () => {
     if (readOnly) return;
-    const conversation = { id: `local-${Date.now()}`, title: 'New conversation', messages: [] };
+    const emptyLocalConversation = conversations.find((conversation) => !conversation.serverId && conversation.messages.length === 0);
+    if (emptyLocalConversation) {
+      setActiveId(emptyLocalConversation.id);
+      return;
+    }
+    const conversation = { id: `local-${Date.now()}`, title: 'New conversation', messages: [], createdAt: new Date().toISOString(), messageCount: 0 };
     setConversations((current) => [conversation, ...current]);
     setActiveId(conversation.id);
+  };
+
+  const renameConversation = async (conversation) => {
+    if (readOnly) return;
+    const title = window.prompt('Rename conversation', conversation.title || '');
+    if (title === null) return;
+    const cleaned = title.trim();
+    if (!cleaned) { setHistoryError('Enter a conversation name before saving.'); return; }
+    try {
+      let savedTitle = cleaned.slice(0, 200);
+      if (conversation.serverId) {
+        const response = await api.patch(`/chat/conversations/${encodeURIComponent(conversation.serverId)}`, { title: savedTitle });
+        savedTitle = response?.conversation?.title || savedTitle;
+      }
+      setConversations((current) => current.map((item) => item.id === conversation.id ? { ...item, title: savedTitle } : item));
+      setHistoryError('');
+      if (conversation.serverId) window.dispatchEvent(new CustomEvent('scrapescout:conversation-updated', { detail: { conversationId: conversation.serverId, title: savedTitle } }));
+    } catch (error) {
+      setHistoryError(friendlyConversationError(error, 'rename'));
+    }
+  };
+
+  const deleteConversation = async (conversation) => {
+    if (readOnly) return;
+    if (!window.confirm(`Permanently delete “${conversation.title || 'this conversation'}”? Business records and workflow history will remain.`)) return;
+    try {
+      if (conversation.serverId) {
+        const response = await api.del(`/chat/conversations/${encodeURIComponent(conversation.serverId)}`);
+        if (response?.deleted !== true) throw new Error('The conversation deletion was not confirmed.');
+      }
+      const remaining = conversations.filter((item) => item.id !== conversation.id);
+      setConversations(remaining);
+      if (activeId === conversation.id) setActiveId(remaining[0]?.id || '');
+      setHistoryError('');
+      if (conversation.serverId) window.dispatchEvent(new CustomEvent('scrapescout:conversation-deleted', { detail: { conversationId: conversation.serverId } }));
+    } catch (error) {
+      setHistoryError(friendlyConversationError(error, 'delete'));
+    }
   };
 
   const updateActiveMessages = useCallback((update) => {
@@ -108,37 +174,69 @@ export default function AIAssistantPage({ api, demoMode = false, currentUser }) 
       if (conversation.id !== activeId) return conversation;
       const messages = typeof update === 'function' ? update(conversation.messages) : update;
       const firstUserMessage = messages.find((message) => message.role === 'user');
-      return { ...conversation, messages, title: conversation.title === 'New conversation' && firstUserMessage ? firstUserMessage.content.slice(0, 38) : conversation.title };
+      return { ...conversation, messages, messageCount: messages.length, updatedAt: new Date().toISOString(), title: conversation.title === 'New conversation' && firstUserMessage ? firstUserMessage.content.slice(0, 38) : conversation.title };
     }));
   }, [activeId]);
 
-  const history = useMemo(() => conversations, [conversations]);
+  const history = useMemo(() => {
+    const query = historySearch.trim().toLocaleLowerCase();
+    return conversations.filter((conversation) => !query || String(conversation.title || '').toLocaleLowerCase().includes(query));
+  }, [conversations, historySearch]);
+
+  const formatConversationDate = (value) => {
+    if (!value) return '';
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return '';
+    return new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }).format(date);
+  };
 
   return (
-    <section className="assistant-page" aria-label="AI Assistant">
+    <section className={`assistant-page${historyCollapsed ? ' assistant-page--history-collapsed' : ''}${fullScreen ? ' assistant-page--fullscreen' : ''}`} aria-label="AI Assistant">
       <div className="assistant-page-intro">
         <div><h2>AI Assistant</h2><p>Ask in your own words about approved company knowledge and information available to you.</p></div>
-        <button type="button" className="primary-btn" onClick={createConversation} disabled={readOnly}>＋ New Chat</button>
+        <div className="assistant-page-actions">
+          <button type="button" className="secondary-btn assistant-toolbar-btn" onClick={() => setHistoryCollapsed((value) => !value)} aria-expanded={!historyCollapsed} aria-controls="assistant-conversation-sidebar">{historyCollapsed ? 'Show chats' : 'Hide chats'}</button>
+          <button type="button" className="secondary-btn assistant-toolbar-btn" onClick={() => setFullScreen((value) => !value)} aria-pressed={fullScreen}>{fullScreen ? 'Exit full screen' : 'Expand'}</button>
+          <button type="button" className="primary-btn" onClick={createConversation} disabled={readOnly}>New Chat</button>
+        </div>
       </div>
       {historyError && <p role="alert">{historyError}</p>}
       <div className="assistant-workspace">
-        <aside className="assistant-history" aria-label="Conversation history">
-          <h3>Recent chats</h3>
+        <aside id="assistant-conversation-sidebar" className="assistant-history" aria-label="Conversation history" hidden={historyCollapsed}>
+          <div className="assistant-history-heading"><h3>Recent chats</h3><span className="badge badge-neutral">{history.length}</span></div>
+          {conversations.length > 0 && <div className="assistant-history-search">
+            <label className="visually-hidden" htmlFor="assistant-history-search">Search conversations</label>
+            <input id="assistant-history-search" type="search" value={historySearch} onChange={(event) => setHistorySearch(event.target.value)} placeholder="Search conversations" />
+          </div>}
           {historyLoading ? <p role="status" className="muted-text">Loading conversations…</p> : history.length === 0 ? <p className="muted-text">No saved conversations yet. Start a chat to create one.</p> : (
             <ul>
               {history.map((conversation) => (
                 <li key={conversation.id}>
                   <button type="button" className={conversation.id === activeId ? 'active' : ''} aria-current={conversation.id === activeId ? 'page' : undefined} onClick={() => setActiveId(conversation.id)}>
-                    <span>{conversation.title}</span><small>{conversation.messages.length ? `${conversation.messages.length} messages` : 'Empty chat'}</small>
+                    <span>{conversation.title}</span>
+                    <small>{conversation.messages.length
+                      ? `${conversation.messages.length} messages`
+                      : conversation.messageCount > 0 ? `${conversation.messageCount} messages`
+                        : conversation.messageCount === 0 ? 'No messages'
+                          : conversation.serverId ? 'Saved conversation' : 'New chat'}
+                      {(formatConversationDate(conversation.updatedAt || conversation.createdAt)) && ` · ${formatConversationDate(conversation.updatedAt || conversation.createdAt)}`}</small>
                   </button>
+                  {!readOnly && <details className="assistant-conversation-menu">
+                    <summary aria-label={`Actions for ${conversation.title || 'conversation'}`} title="Conversation actions">⋯</summary>
+                    <div role="group" aria-label={`Conversation actions for ${conversation.title || 'conversation'}`}>
+                      <button type="button" onClick={() => renameConversation(conversation)}>Rename</button>
+                      <button type="button" className="assistant-conversation-delete" onClick={() => deleteConversation(conversation)}>Delete</button>
+                    </div>
+                  </details>}
                 </li>
               ))}
             </ul>
           )}
+          {!historyLoading && conversations.length > 0 && history.length === 0 && <p className="muted-text" role="status">No conversations match that search.</p>}
         </aside>
         <section className="assistant-chat-panel" aria-label="Assistant conversation">
           <div className="assistant-panel-header"><div><strong>ScrapeScout Assistant</strong><span>{demoMode ? 'Local demo · synthetic data' : readOnly ? 'Your saved conversations are available to review.' : providerStatus?.generation_available ? 'Your records stay private. External answers are optional.' : providerStatus?.status_unavailable ? 'I can’t check response availability right now; I’ll explain if a service is unavailable.' : 'You can still ask about approved company information.'}</span></div><span className="assistant-status-dot">{demoMode ? 'Demo' : providerStatus?.generation_available ? 'Ready' : providerStatus ? 'Limited' : 'Checking'}</span></div>
-          {activeConversation ? <AssistantConversation key={activeConversation.id} sessionKey={activeConversation.id} consentScope={currentUser?.organization_id && currentUser?.id ? `${currentUser.organization_id}:${currentUser.id}` : ''} initialMessages={activeConversation.messages} onMessagesChange={updateActiveMessages} api={api} demoMode={demoMode} readOnly={readOnly} providerAvailable={Boolean(providerStatus?.generation_available)} externalProcessingConsentRequired={Boolean(providerStatus?.external_processing_consent_required)} initialConversationId={activeConversation.serverId} onConversationId={(serverId) => setConversations((current) => current.map((conversation) => conversation.id === activeId ? { ...conversation, serverId } : conversation))} /> : <div className="assistant-empty-state"><h3>{readOnly ? 'Conversation history' : 'Start a conversation'}</h3><p>Your chat history is private to your authenticated account.</p>{!readOnly && <button type="button" className="primary-btn" onClick={createConversation}>New chat</button>}</div>}
+          {activeConversation ? <AssistantConversation key={activeConversation.id} sessionKey={activeConversation.id} consentScope={currentUser?.organization_id && currentUser?.id ? `${currentUser.organization_id}:${currentUser.id}` : ''} initialMessages={activeConversation.messages} onMessagesChange={updateActiveMessages} api={api} demoMode={demoMode} readOnly={readOnly} role={currentUser?.role || 'viewer'} providerAvailable={Boolean(providerStatus?.generation_available)} externalProcessingConsentRequired={Boolean(providerStatus?.external_processing_consent_required)} initialConversationId={activeConversation.serverId} onConversationId={(serverId) => setConversations((current) => current.map((conversation) => conversation.id === activeId ? { ...conversation, serverId } : conversation))} /> : <div className="assistant-empty-state"><h3>{readOnly ? 'Conversation history' : 'Start a conversation'}</h3><p>Your chat history is private to your authenticated account.</p>{!readOnly && <button type="button" className="primary-btn" onClick={createConversation}>New chat</button>}</div>}
         </section>
       </div>
     </section>

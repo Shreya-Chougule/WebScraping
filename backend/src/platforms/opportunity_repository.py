@@ -716,16 +716,37 @@ class TrustedSupabaseOpportunityRepository:
         except Exception:
             return None
 
-    def list_manual_intakes(self) -> list[dict[str, Any]]:
+    def record_automation_discovery_outcome(self, *, run_id: str, succeeded: bool) -> dict[str, Any]:
+        """Append one tenant-bound discovery outcome to the durable agent event ledger.
+
+        This is gated at the caller until the separately reviewed outbox
+        migration is installed. It records only the run reference, never listing
+        text or provider data.
+        """
+        if self.context.role != "admin":
+            raise PermissionError("Organization Admin authorization is required for discovery outcomes.")
+        if not isinstance(run_id, str) or not run_id or len(run_id) > 200:
+            raise ValueError("A bounded discovery run identifier is required.")
+        return self._rpc("emit_agent_automation_event", {
+            "p_organization_id": self.context.organization_id,
+            "p_actor_id": self.context.user_id,
+            "p_event_type": "discovery.completed" if succeeded else "discovery.failed",
+            "p_record_reference": run_id,
+            "p_idempotency_key": f"discovery-run:{run_id}:{'succeeded' if succeeded else 'failed'}",
+        })
+
+    def list_manual_intakes(self, *, limit: int = 100) -> list[dict[str, Any]]:
         if self.context.role == "viewer":
             raise PermissionError("Viewers cannot view unreviewed manual intake.")
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise ValueError("Private intake limit must be between 1 and 100.")
         try:
             query = (self._client.table(MANUAL_INTAKE_TABLE).select("*")
                      .eq("organization_id", self.context.organization_id)
                      .eq("status", "pending_review"))
             if self.context.role != "admin":
                 query = query.eq("submitted_by", self.context.user_id)
-            response = query.execute()
+            response = query.limit(limit).execute()
             rows = getattr(response, "data", None)
             if getattr(response, "error", None) is not None or not isinstance(rows, list):
                 raise RuntimeError("invalid database response")
@@ -739,6 +760,34 @@ class TrustedSupabaseOpportunityRepository:
             return result
         except Exception as exc:
             raise OpportunityRepositoryError("Organization-scoped manual intake retrieval is unavailable.") from exc
+
+    def get_manual_intake_sources(self, intake_ids: list[str]) -> list[dict[str, Any]]:
+        """Read bounded, role-scoped intake citations for assistant history."""
+        if self.context.role == "viewer":
+            raise PermissionError("Viewers cannot access private intake sources.")
+        if not isinstance(intake_ids, list) or not 1 <= len(intake_ids) <= 10 or any(
+            not isinstance(value, str) or not value.strip() for value in intake_ids
+        ):
+            raise ValueError("A bounded intake source list is required.")
+        try:
+            query = (self._client.table(MANUAL_INTAKE_TABLE)
+                     .select("id,organization_id,submitted_by,status,payload")
+                     .eq("organization_id", self.context.organization_id)
+                     .in_("id", list(dict.fromkeys(intake_ids))))
+            if self.context.role != "admin":
+                query = query.eq("submitted_by", self.context.user_id)
+            response = query.execute()
+            rows = getattr(response, "data", None)
+            if getattr(response, "error", None) is not None or not isinstance(rows, list):
+                raise RuntimeError("invalid database response")
+            if any(not isinstance(row, dict)
+                   or row.get("organization_id") != self.context.organization_id
+                   or (self.context.role != "admin" and row.get("submitted_by") != self.context.user_id)
+                   for row in rows):
+                raise RuntimeError("database returned an unauthorized intake source")
+            return [deepcopy(row) for row in rows]
+        except Exception as exc:
+            raise OpportunityRepositoryError("Private intake source hydration is unavailable.") from exc
 
     def list_associations(self, *, qualifying_status: str | None = None) -> list[dict[str, Any]]:
         if qualifying_status not in {None, "pending", "approved", "rejected"}:
@@ -876,6 +925,22 @@ class TrustedSupabaseOpportunityRepository:
         except Exception as exc:
             raise OpportunityRepositoryError("Canonical opportunity matching is unavailable.") from exc
 
+    def promote_automated_truelancer_intake(
+        self, *, intake_id: str, idempotency_key: str
+    ) -> dict[str, Any]:
+        if self.context.role != "admin":
+            raise PermissionError("Admin authorization required.")
+
+        return self._rpc(
+            "promote_automated_truelancer_intake",
+            {
+                "p_organization_id": self.context.organization_id,
+                "p_actor_id": self.context.user_id,
+                "p_intake_id": _require_uuid(intake_id, "intake ID"),
+                "p_idempotency_key": idempotency_key,
+            },
+        )
+
     def link_manual_intake(self, *, intake_id: str, canonical_project_id: str, idempotency_key: str) -> dict[str, Any]:
         if self.context.role != "admin":
             raise PermissionError("Organization Admin authorization is required.")
@@ -934,6 +999,35 @@ class TrustedSupabaseOpportunityRepository:
             "p_organization_id": self.context.organization_id,
             "p_actor_id": self.context.user_id,
             "p_association_id": association_id,
+            "p_expected_config_version": expected_config_version,
+            "p_eligibility_status": eligibility_status,
+            "p_score": score,
+            "p_decision": decision,
+            "p_idempotency_key": idempotency_key,
+        })
+
+    def record_initial_qualification_evaluation(
+        self,
+        *,
+        association_id: str,
+        expected_config_version: int,
+        eligibility_status: str,
+        score: float | None,
+        decision: dict[str, Any],
+        idempotency_key: str,
+    ) -> dict[str, Any]:
+        """Persist the first automatic evaluation without replacing review.
+
+        The database RPC locks the association, requires an active Admin and
+        refuses to overwrite any existing evaluation/history. Actor and
+        organization are always taken from this repository's trusted context.
+        """
+        if self.context.role != "admin":
+            raise PermissionError("Organization Admin authorization is required.")
+        return self._rpc("record_initial_opportunity_evaluation", {
+            "p_organization_id": self.context.organization_id,
+            "p_actor_id": self.context.user_id,
+            "p_association_id": _require_uuid(association_id, "association ID"),
             "p_expected_config_version": expected_config_version,
             "p_eligibility_status": eligibility_status,
             "p_score": score,

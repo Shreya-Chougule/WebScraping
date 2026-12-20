@@ -42,6 +42,7 @@ from .models import (
     ConversationRecord,
     ConversationStatus,
     DeliveryStatus,
+    DeliveryResult,
     InboundReplyRequest,
     MessageDirection,
     MessageKind,
@@ -108,6 +109,10 @@ class DailyLimitExceededError(CommunicationError):
     """Raised when outbound sends reach the configured daily sending limit."""
 
 
+class DeliveryProviderError(CommunicationError):
+    """Sanitized delivery adapter failure; provider payloads are never exposed."""
+
+
 class InvalidCommunicationRequestError(CommunicationError):
     """Raised for invalid message content, contact/project mismatch, or closed thread."""
 
@@ -129,6 +134,7 @@ class CommunicationService:
         follow_up_service: Optional[object] = None,
         *,
         context: Optional[TrustedBusinessContext] = None,
+        external_dispatch_enabled: bool = False,
     ) -> None:
         if context is None:
             require_synthetic_test_runtime()
@@ -150,6 +156,7 @@ class CommunicationService:
         self.template_service = template_service
         self.team_provider = team_provider
         self.follow_up_service = follow_up_service
+        self.external_dispatch_enabled = bool(external_dispatch_enabled)
         self.delivery_adapters: Dict[CommunicationChannel, OutboundDeliveryAdapter] = (
             dict(delivery_adapters)
             if delivery_adapters is not None
@@ -586,6 +593,7 @@ class CommunicationService:
         subject: Optional[str],
         body: str,
         mark_manual_sent: bool,
+        idempotency_key: Optional[str] = None,
     ) -> Tuple[DeliveryStatus, Optional[str], bool, Optional[str], Optional[datetime]]:
         settings = self.repository.get_automation_settings()
         override = self.repository.get_opportunity_override(project_id)
@@ -671,7 +679,8 @@ class CommunicationService:
                     "No platform delivery adapter configured; manual handling required.",
                     None,
                 )
-            if type(adapter) is not MockPlatformMessageAdapter:
+            is_dry_run_adapter = type(adapter) is MockPlatformMessageAdapter
+            if not is_dry_run_adapter and not self.external_dispatch_enabled:
                 return (
                     DeliveryStatus.MANUAL_PENDING,
                     None,
@@ -679,13 +688,30 @@ class CommunicationService:
                     "External platform dispatch is disabled; manual handling is required.",
                     None,
                 )
-            result = adapter.send(
-                recipient=recipient,
-                subject=subject,
-                body=body,
-                metadata={"project_id": project_id, "platform_key": platform_key},
-            )
-            if not result.is_dry_run:
+            if not is_dry_run_adapter and (
+                not idempotency_key
+                or getattr(adapter, "supports_idempotency", False) is not True
+            ):
+                return (
+                    DeliveryStatus.MANUAL_PENDING,
+                    None,
+                    True,
+                    "The configured provider does not support safe idempotent dispatch; manual handling is required.",
+                    None,
+                )
+            try:
+                result = adapter.send(
+                    recipient=recipient,
+                    subject=subject,
+                    body=body,
+                    metadata={"project_id": project_id, "platform_key": platform_key,
+                              "idempotency_key": idempotency_key or ""},
+                )
+            except Exception as exc:
+                raise DeliveryProviderError("The delivery provider did not confirm the message outcome.") from exc
+            if not isinstance(result, DeliveryResult):
+                raise DeliveryProviderError("The delivery provider returned an invalid message outcome.")
+            if not result.is_dry_run and not self.external_dispatch_enabled:
                 return (
                     DeliveryStatus.MANUAL_PENDING,
                     None,
@@ -693,6 +719,10 @@ class CommunicationService:
                     "The platform adapter did not confirm dry-run mode.",
                     None,
                 )
+            if result.delivered and not result.is_dry_run and result.delivery_status not in {
+                DeliveryStatus.SENT, DeliveryStatus.DELIVERED
+            }:
+                raise DeliveryProviderError("The delivery provider returned an inconsistent message status.")
             return (
                 result.delivery_status,
                 result.external_message_id,
@@ -720,7 +750,8 @@ class CommunicationService:
                 "No email delivery adapter configured; manual handling required.",
                 None,
             )
-        if type(adapter) is not MockEmailDeliveryAdapter:
+        is_dry_run_adapter = type(adapter) is MockEmailDeliveryAdapter
+        if not is_dry_run_adapter and not self.external_dispatch_enabled:
             return (
                 DeliveryStatus.MANUAL_PENDING,
                 None,
@@ -728,20 +759,36 @@ class CommunicationService:
                 "External email dispatch is disabled; manual handling is required.",
                 None,
             )
-        result = adapter.send(
-            recipient=contact.email,
-            subject=subject,
-            body=body,
-            metadata={"project_id": project_id, "contact_id": contact.id},
-        )
-        if not result.is_dry_run:
+        if not is_dry_run_adapter and (
+            not idempotency_key
+            or getattr(adapter, "supports_idempotency", False) is not True
+        ):
             return (
                 DeliveryStatus.MANUAL_PENDING,
                 None,
                 True,
-                "The email adapter did not confirm dry-run mode.",
+                "The configured provider does not support safe idempotent dispatch; manual handling is required.",
                 None,
             )
+        try:
+            result = adapter.send(
+                recipient=contact.email,
+                subject=subject,
+                body=body,
+                metadata={"project_id": project_id, "contact_id": contact.id,
+                          "idempotency_key": idempotency_key or ""},
+            )
+        except Exception as exc:
+            raise DeliveryProviderError("The delivery provider did not confirm the message outcome.") from exc
+        if not isinstance(result, DeliveryResult):
+            raise DeliveryProviderError("The delivery provider returned an invalid message outcome.")
+        if not result.is_dry_run and not self.external_dispatch_enabled:
+            return (DeliveryStatus.MANUAL_PENDING, None, True,
+                    "External email dispatch is disabled; manual handling is required.", None)
+        if result.delivered and not result.is_dry_run and result.delivery_status not in {
+            DeliveryStatus.SENT, DeliveryStatus.DELIVERED
+        }:
+            raise DeliveryProviderError("The delivery provider returned an inconsistent message status.")
         return (
             result.delivery_status,
             result.external_message_id,
@@ -842,6 +889,7 @@ class CommunicationService:
                 subject=rendered_subject,
                 body=rendered_body,
                 mark_manual_sent=payload.mark_manual_sent,
+                idempotency_key=payload.idempotency_key,
             )
 
             now = datetime.now(timezone.utc)
@@ -874,6 +922,7 @@ class CommunicationService:
                     template_version=tpl_ver,
                     subject=rendered_subject,
                     body=rendered_body,
+                    context=dict(payload.context),
                     sender_user_id=actor_user_id,
                     delivery_status=delivery_status,
                     idempotency_key=payload.idempotency_key,
@@ -1014,6 +1063,7 @@ class CommunicationService:
                 subject=rendered_subject,
                 body=rendered_body,
                 mark_manual_sent=payload.mark_manual_sent,
+                idempotency_key=payload.idempotency_key,
             )
 
             now = datetime.now(timezone.utc)
@@ -1031,6 +1081,7 @@ class CommunicationService:
                     template_version=tpl_ver,
                     subject=rendered_subject,
                     body=rendered_body,
+                    context=dict(payload.context),
                     sender_user_id=actor_user_id,
                     delivery_status=delivery_status,
                     idempotency_key=payload.idempotency_key,
@@ -1095,6 +1146,23 @@ class CommunicationService:
                     "recording a manual reply."
                 )
 
+            if payload.idempotency_key:
+                existing_message = self.repository.find_message_by_idempotency_key(
+                    conversation.project_id, payload.idempotency_key,
+                    payload.channel or conversation.channel,
+                )
+                if existing_message is not None:
+                    if (existing_message.conversation_id != conversation.id
+                            or existing_message.direction != MessageDirection.INBOUND
+                            or existing_message.body != payload.body.strip()):
+                        raise InvalidCommunicationRequestError(
+                            "This reply request identifier was already used for different content."
+                        )
+                    return OutreachResponse(
+                        conversation=conversation, message=existing_message,
+                        idempotent_replay=True,
+                    )
+
             contact = self.repository.get_contact(conversation.contact_id)
             if contact is None:
                 raise ContactNotFoundError(
@@ -1117,6 +1185,7 @@ class CommunicationService:
                     body=payload.body.strip(),
                     sender_user_id=actor_user_id,
                     delivery_status=DeliveryStatus.RECEIVED,
+                    idempotency_key=payload.idempotency_key,
                     external_message_id=payload.external_message_id,
                     sent_at=now,
                     created_at=now,

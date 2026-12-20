@@ -1,8 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react';
 import AssistantConversation from './AssistantConversation';
 import { friendlyConversationError } from './assistantErrors';
+import { mergeConversationMessages } from './conversationHistory';
 
-export default function ChatbotWidget({ api, demoMode = false, readOnly = false, currentUser }) {
+export default function ChatbotWidget({ api, demoMode = false, readOnly = false, currentUser, hideWhenFullPage = false }) {
   const [open, setOpen] = useState(false);
   const [minimized, setMinimized] = useState(false);
   const [providerStatus, setProviderStatus] = useState(null);
@@ -61,6 +62,47 @@ export default function ChatbotWidget({ api, demoMode = false, readOnly = false,
     return () => { cancelled = true; };
   }, [api, currentUser?.id, demoMode, historyLoadedFor, open]);
 
+  useEffect(() => {
+    if (hideWhenFullPage && open) { setOpen(false); setMinimized(false); }
+  }, [hideWhenFullPage, open]);
+
+  useEffect(() => {
+    if (demoMode || !api) return undefined;
+    const syncConversation = async (event) => {
+      const conversationId = String(event.detail?.conversationId || '');
+      if (!conversationId) return;
+      if (event.type === 'scrapescout:conversation-deleted') {
+        if (conversation?.id === conversationId) {
+          setConversation(null); setSavedMessages([]); setHistoryLoadedFor('');
+        }
+        return;
+      }
+      try {
+        const detail = await api.get(`/chat/conversations/${encodeURIComponent(conversationId)}`);
+        const messages = (detail.messages || []).map((message) => ({
+          id: message.id, role: message.role, content: message.content,
+          createdAt: message.created_at,
+          knowledgeSourceIds: message.knowledge_source_ids || [],
+          applicationSourceIds: message.application_source_ids || [],
+          knowledgeSources: message.knowledge_sources || [],
+          applicationSources: message.application_sources || [],
+        }));
+        if (!conversation || conversation.id === conversationId) {
+          setConversation({ id: conversationId });
+          setSavedMessages((current) => mergeConversationMessages(current, messages));
+        }
+      } catch {
+        // The full-page view owns the user-visible error; avoid a second toast.
+      }
+    };
+    window.addEventListener('scrapescout:conversation-updated', syncConversation);
+    window.addEventListener('scrapescout:conversation-deleted', syncConversation);
+    return () => {
+      window.removeEventListener('scrapescout:conversation-updated', syncConversation);
+      window.removeEventListener('scrapescout:conversation-deleted', syncConversation);
+    };
+  }, [api, conversation, demoMode]);
+
   const closeChat = () => {
     setOpen(false);
     setMinimized(false);
@@ -77,6 +119,8 @@ export default function ChatbotWidget({ api, demoMode = false, readOnly = false,
     }
   };
 
+  if (hideWhenFullPage) return null;
+
   return (
     <div className="chatbot-widget">
         <section ref={panelRef} hidden={!open} className={`chatbot-panel${minimized ? ' minimized' : ''}`} id="scrapescout-chat-panel" aria-label="ScrapeScout chatbot" aria-hidden={!open}>
@@ -87,11 +131,11 @@ export default function ChatbotWidget({ api, demoMode = false, readOnly = false,
               <button type="button" aria-label="Close chat" onClick={closeChat}>×</button>
             </div>
           </header>
-          <div hidden={minimized} aria-hidden={minimized}>
+          <div className="chatbot-content" hidden={minimized} aria-hidden={minimized}>
             {historyError && <p className="assistant-history-error" role="status">{historyError}</p>}
             <AssistantConversation
               compact title="Message ScrapeScout Assistant" api={api} demoMode={demoMode}
-              readOnly={readOnly} providerAvailable={Boolean(providerStatus?.generation_available)}
+              readOnly={readOnly} role={currentUser?.role || 'viewer'} providerAvailable={Boolean(providerStatus?.generation_available)}
               externalProcessingConsentRequired={Boolean(providerStatus?.external_processing_consent_required)}
               sessionKey={`floating-${currentUser?.id || 'assistant'}`}
               consentScope={currentUser?.organization_id && currentUser?.id ? `${currentUser.organization_id}:${currentUser.id}` : ''}

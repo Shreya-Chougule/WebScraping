@@ -15,6 +15,8 @@ class KnowledgeBaseChatRetriever:
 
     def __init__(self, service: ApprovedKnowledgeService, context: TrustedBusinessContext):
         self._context = context
+        self.context = context
+        self.bound_organization_id = context.organization_id
         self._provider = KnowledgeBaseKnowledgeProvider(service, context)
 
     def retrieve_relevant(

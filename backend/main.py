@@ -242,6 +242,16 @@ async def lifespan(app: FastAPI):
     # Initialize scheduler; propagate any exception so FastAPI startup fails when configuration is invalid
     start_scheduler_from_config()
 
+    # Durable agent automation is a separate, explicit opt-in. It never starts
+    # from organization configuration alone and its database global gate also
+    # defaults to stopped.
+    if os.getenv("AGENT_AUTOMATION_WORKER_ENABLED", "false").strip().lower() == "true":
+        try:
+            from src.agent.automation import start_agent_automation_worker
+        except ImportError:  # pragma: no cover - package import fallback
+            from backend.src.agent.automation import start_agent_automation_worker
+        start_agent_automation_worker(supabase)
+
     if is_scheduler_enabled_in_env():
         try:
             _sync_persisted_schedules()
@@ -373,6 +383,14 @@ except ImportError:
         _business_ops_router = None
         _persistent_notifications_router = None
 
+try:
+    from src.agent.router import router as _agent_router
+except ImportError:
+    try:
+        from backend.src.agent.router import router as _agent_router
+    except ImportError:
+        _agent_router = None
+
 if _chat_router is not None:
     app.include_router(_chat_router)
 if _teams_router is not None:
@@ -388,6 +406,8 @@ if _business_ops_router is not None:
     app.include_router(_business_ops_router)
 if _persistent_notifications_router is not None:
     app.include_router(_persistent_notifications_router)
+if _agent_router is not None:
+    app.include_router(_agent_router)
 
 
 # ============================================================
@@ -2082,7 +2102,7 @@ def mark_notification_as_read(
     return {"status": "success", "id": notification_id}
 
 
-@app.post("/notifications/read-all")
+@app.post("/notifications/read-all", include_in_schema=False)
 def mark_all_notifications_read(
     current_user: CurrentUser = Depends(get_current_user),
 ):

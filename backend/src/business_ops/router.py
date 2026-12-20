@@ -50,12 +50,14 @@ from .communication_service import (
     ContactOptedOutError,
     ConversationNotFoundError,
     DailyLimitExceededError,
+    DeliveryProviderError,
     DuplicateContactError,
     DuplicateOutreachError,
     InvalidCommunicationRequestError,
     MissingAssignedOwnerError,
 )
 from .models import (
+    AssignmentRecommendationResponse,
     AssignmentHistoryResponse,
     AssignmentListResponse,
     AssignmentRecord,
@@ -348,6 +350,23 @@ def auto_assign_opportunity(
         raise _translate_service_error(exc) from exc
 
 
+@router.get(
+    "/{project_id}/recommendations",
+    response_model=AssignmentRecommendationResponse,
+)
+def recommend_opportunity_assignees(
+    project_id: str,
+    service: AssignmentService = Depends(get_assignment_service),
+):
+    """Return evidence-based employee recommendations without changing ownership."""
+    try:
+        if service.context is not None and service.context.role not in {"admin", "team_manager"}:
+            raise BusinessAuthorizationError("Employee recommendations require Admin or Team Manager authority.")
+        return service.recommend_assignees(project_id)
+    except (AssignmentError, BusinessAuthorizationError) as exc:
+        raise _translate_service_error(exc) from exc
+
+
 @router.post(
     "/{project_id}/assign",
     response_model=AssignmentRecord,
@@ -534,6 +553,8 @@ def _translate_template_error(exc: TemplateError) -> HTTPException:
 def _translate_communication_error(exc: CommunicationError) -> HTTPException:
     if isinstance(exc, BusinessAuthorizationError):
         return HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="The requested operation is not authorized.")
+    if isinstance(exc, DeliveryProviderError):
+        return HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Message delivery could not be confirmed. Check the communication history before retrying.")
     if isinstance(
         exc,
         (
@@ -1061,6 +1082,55 @@ def list_follow_ups(
         limit=limit,
         offset=offset,
     )
+
+
+@follow_ups_router.get("/config/{project_id}")
+def get_follow_up_configuration(
+    project_id: str,
+    context: TrustedBusinessContext = Depends(get_trusted_business_context),
+    service: FollowUpService = Depends(get_follow_up_service),
+):
+    """Read the existing per-opportunity follow-up configuration for Admins."""
+    if context.role != "admin":
+        raise HTTPException(status_code=403, detail="Administrator access required.")
+    try:
+        configuration = service.get_config(project_id)
+        return {
+            "configuration": configuration,
+            "stop_conditions": [
+                "organization or opportunity automation is paused",
+                "opportunity is unavailable or closed",
+                "contact is missing, unverified, or opted out",
+                "the conversation has a reply, decline, opt-out, or closed status",
+            ],
+            "external_execution_enabled": False,
+        }
+    except (FollowUpError, BusinessAuthorizationError) as exc:
+        raise _translate_follow_up_error(exc) from exc
+
+
+@follow_ups_router.put("/config/{project_id}")
+def update_follow_up_configuration(
+    project_id: str,
+    payload: FollowUpConfigUpdate,
+    context: TrustedBusinessContext = Depends(get_trusted_business_context),
+    service: FollowUpService = Depends(get_follow_up_service),
+):
+    """Save existing Admin-owned per-opportunity follow-up policy settings."""
+    if context.role != "admin":
+        raise HTTPException(status_code=403, detail="Administrator access required.")
+    if not payload.model_dump(exclude_unset=True):
+        raise HTTPException(status_code=422, detail="Provide at least one follow-up setting to change.")
+    try:
+        configuration = service.update_config(
+            project_id, payload, actor_user_id=context.user_id,
+        )
+        return {
+            "configuration": configuration,
+            "external_execution_enabled": False,
+        }
+    except (FollowUpError, BusinessAuthorizationError) as exc:
+        raise _translate_follow_up_error(exc) from exc
 
 
 @follow_ups_router.post("/{follow_up_id}/approve", response_model=FollowUpRecord)

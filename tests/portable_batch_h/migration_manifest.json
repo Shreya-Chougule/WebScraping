@@ -1,0 +1,152 @@
+{
+  "migration_count": 24,
+  "excluded": [
+    "20261207_02_global_function_default_public_execute.sql"
+  ],
+  "migrations": [
+    {
+      "source": "20261207_01_public_api_security_hardening.sql",
+      "portable_name": "20261207000001_public_api_security_hardening.sql",
+      "sha256": "5d707ad515156812c43a63a50a6333bf821f3dc75aa7be4a735ff7c936878e7d",
+      "bytes": 19608
+    },
+    {
+      "source": "20261207_03_identity_organizations_teams.sql",
+      "portable_name": "20261207000003_identity_organizations_teams.sql",
+      "sha256": "5520076d2a36f7d40fd4a48844fd80d32477f53506d533d9226a32845448c0c2",
+      "bytes": 33070
+    },
+    {
+      "source": "20261207_04_opportunity_qualification.sql",
+      "portable_name": "20261207000004_opportunity_qualification.sql",
+      "sha256": "6ce8e6e107bea7cdb9c00bd8284ba2eb6227f60c01296d95738fd3e7e3eb0208",
+      "bytes": 22870
+    },
+    {
+      "source": "20261207_05_company_knowledge_base.sql",
+      "portable_name": "20261207000005_company_knowledge_base.sql",
+      "sha256": "caa4e9ddbbb9029a3a3ddef0de2fc8463e6994b054dc56e9206b6d0b31bd1fdc",
+      "bytes": 25083
+    },
+    {
+      "source": "20261208_06_business_operations_persistence.sql",
+      "portable_name": "20261208000006_business_operations_persistence.sql",
+      "sha256": "ff0f095f0c4f181e32bd33f0adc3a9ad94f15d5f7750fec7bd28a709a8e77d20",
+      "bytes": 62120
+    },
+    {
+      "source": "20261208_07_notifications_assistant_scheduling.sql",
+      "portable_name": "20261208000007_notifications_assistant_scheduling.sql",
+      "sha256": "8d47bbd5dac8a6424d720e9f7678708a247a9a2eb183588c1519108d076e063b",
+      "bytes": 20160
+    },
+    {
+      "source": "20261208_08_contacts_templates_persistence.sql",
+      "portable_name": "20261208000008_contacts_templates_persistence.sql",
+      "sha256": "e43c11a1de0decb6ff3cb5e7d8a89714c8a5ff6d0d2906d60bf5dbc90d43e85d",
+      "bytes": 33282
+    },
+    {
+      "source": "20261208_09_deals_proposals_persistence.sql",
+      "portable_name": "20261208000009_deals_proposals_persistence.sql",
+      "sha256": "5fdae1cc23d858ba03df6f7be64d2733a8c7688d5260abb1ebc8d61c72551fb0",
+      "bytes": 35247
+    },
+    {
+      "source": "20261208_10_followups_persistence.sql",
+      "portable_name": "20261208000010_followups_persistence.sql",
+      "sha256": "b318d1799af7fd49aada922d398e4e6dd4e1c9279acd1787f8526cc660d3bd86",
+      "bytes": 37368
+    },
+    {
+      "source": "20261208_11_communication_pricing_persistence.sql",
+      "portable_name": "20261208000011_communication_pricing_persistence.sql",
+      "sha256": "6c69bc8ba0c7249e695da5e0b7379440bb07a3087ab363bb46880ffc1c3dccff",
+      "bytes": 16629
+    },
+    {
+      "source": "20261208_12_business_detail_lifecycle.sql",
+      "portable_name": "20261208000012_business_detail_lifecycle.sql",
+      "sha256": "ddab36d5b2bbf051114c6e83e7b0ca2020dc1353f89825999b7eca4131b6675e",
+      "bytes": 33655
+    },
+    {
+      "source": "20261209_13_business_conversation_transition_rpc.sql",
+      "portable_name": "20261209000013_business_conversation_transition_rpc.sql",
+      "sha256": "171d7c1823c4397c78433e4809396881646db13447f013756d40694df1425c7b",
+      "bytes": 4883
+    },
+    {
+      "source": "20261209_14_qualification_atomic_config.sql",
+      "portable_name": "20261209000014_qualification_atomic_config.sql",
+      "sha256": "f9cfe2ac5386ba3bbb9403fe7041f298df66e32db974a51bee272d60cf5c842e",
+      "bytes": 19031
+    },
+    {
+      "source": "20261209_15_qualification_idempotency_version.sql",
+      "portable_name": "20261209000015_qualification_idempotency_version.sql",
+      "sha256": "2f78f50f0f482d9db9ecef2c52a4880a80ecd6e0f1c456ed53fe1f8b5519ab7b",
+      "bytes": 10226
+    },
+    {
+      "source": "20261211_16_team_management_write_rpcs.sql",
+      "portable_name": "20261211000016_team_management_write_rpcs.sql",
+      "sha256": "1b4c2b8617c423146b1324b02b62bccbe30f5e83341d81bfa2f75cc8b299ad2e",
+      "bytes": 13352
+    },
+    {
+      "source": "20261216_17_agent_action_policies.sql",
+      "portable_name": "20261216000017_agent_action_policies.sql",
+      "sha256": "639f94ea64ca73622a5cbe206443aa88ea1630575beadcd362c5cc54d1789a47",
+      "bytes": 17588
+    },
+    {
+      "source": "20261216_18_agent_execution_ledger.sql",
+      "portable_name": "20261216000018_agent_execution_ledger.sql",
+      "sha256": "8346552eefa7630d41f9751c67e61860d04ee47ef08875517559645cfdf25ff2",
+      "bytes": 36375
+    },
+    {
+      "source": "20261216_19_reminder_resolution.sql",
+      "portable_name": "20261216000019_reminder_resolution.sql",
+      "sha256": "0ca0f914559607c21d27946ff11b8434a49af82f297b86cb6b308bfa7572f6ce",
+      "bytes": 4099
+    },
+    {
+      "source": "20261216_20_follow_up_task_updates.sql",
+      "portable_name": "20261216000020_follow_up_task_updates.sql",
+      "sha256": "2fc94a0cd6237c24ec8a607625a3bb237b31f73a6d731c426e590c98a77bb751",
+      "bytes": 7503
+    },
+    {
+      "source": "20261216_21_team_manager_escalation_authority.sql",
+      "portable_name": "20261216000021_team_manager_escalation_authority.sql",
+      "sha256": "4e3dbdcc8bf969ece78027a12a0720c04f243e27e2697058cefb6d110215a157",
+      "bytes": 4253
+    },
+    {
+      "source": "20261217_22_company_counteroffer_internal_review.sql",
+      "portable_name": "20261217000022_company_counteroffer_internal_review.sql",
+      "sha256": "8e856e0469a619e16198e5d11691476d8b4de9a7ad88eaf0436caa06d8b501fc",
+      "bytes": 5791
+    },
+    {
+      "source": "20261217_23_agent_workflow_orchestration.sql",
+      "portable_name": "20261217000023_agent_workflow_orchestration.sql",
+      "sha256": "38191c71f2d7173119f46be89508f20a3d05d85574c8b42f3b49cc8752c1622c",
+      "bytes": 36912
+    },
+    {
+      "source": "20261217_24_agent_automation_engine.sql",
+      "portable_name": "20261217000024_agent_automation_engine.sql",
+      "sha256": "13829ec749bcd48b4a061612f7c36750f999696ed646c5aa38136af90f07c9c2",
+      "bytes": 61287
+    },
+    {
+      "source": "20261217_25_agent_automation_domain_outbox.sql",
+      "portable_name": "20261217000025_agent_automation_domain_outbox.sql",
+      "sha256": "2bd1dacdb8843529502bbf89242408efaf41efd73f0368a2227f6cdcb5ab071b",
+      "bytes": 20542
+    }
+  ]
+}

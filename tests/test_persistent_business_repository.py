@@ -8,7 +8,7 @@ from backend.src.business_ops.persistent_business_repository import PersistentBu
 from backend.src.business_ops.persistent_runtime import build_persistent_business_operations
 from backend.src.business_ops.models import (
     CommunicationChannel, DeliveryStatus, InternalReminderRecord,
-    MessageDirection, MessageKind, MessageRecord, ReminderType,
+    MessageDirection, MessageKind, MessageRecord, ProposalMilestone, ProposalRecord, ReminderType,
 )
 
 
@@ -74,7 +74,8 @@ def test_persistent_conversation_and_message_calls_bind_tenant_and_actor():
         "actor_id": ACTOR, "direction": "outbound", "kind": "manual_log",
         "delivery_status": "dry_run_sent", "idempotency_key": "message-key", "body": "hello",
         "provider_message_id": None, "data": {"opportunity_id": "opp-a", "contact_id": "contact-a",
-            "channel": "email", "body": "hello", "message_kind": "manual_log"}, "created_at": NOW,
+            "channel": "email", "body": "hello", "message_kind": "manual_log",
+            "context": {"revision_of_message_id": "prior-draft", "revision_number": "1"}}, "created_at": NOW,
     }]
     repo = PersistentBusinessRepository(client=client, context=context())
     conversation = repo.create_conversation(SimpleNamespace(project_id="opp-a", contact_id="contact-a",
@@ -86,14 +87,19 @@ def test_persistent_conversation_and_message_calls_bind_tenant_and_actor():
     stored = repo.create_message(MessageRecord(id="message-a", conversation_id="conversation-a",
         project_id="opp-a", contact_id="contact-a", direction=MessageDirection.OUTBOUND,
         message_kind=MessageKind.MANUAL_LOG, channel=CommunicationChannel.EMAIL, body="hello",
+        context={"revision_of_message_id": "prior-draft", "revision_number": "1"},
         sender_user_id="forged-actor", delivery_status=DeliveryStatus.DRY_RUN_SENT,
         idempotency_key="message-key", created_at=NOW))
     assert stored.id == "message-a"
+    assert stored.context["revision_of_message_id"] == "prior-draft"
     call, params = client.calls[1]
     assert call == "append_business_message"
     assert params["p_actor_id"] == ACTOR
     assert params["p_data"]["opportunity_id"] == "opp-a"
     assert params["p_data"]["contact_id"] == "contact-a"
+    assert params["p_data"]["context"] == {
+        "revision_of_message_id": "prior-draft", "revision_number": "1",
+    }
 
 
 def test_persistent_conversation_projection_update_is_tenant_and_owner_bound():
@@ -295,6 +301,83 @@ def test_pricing_replacement_uses_atomic_tenant_rpc_and_stable_payload_key():
     assert args["p_version"] == 2 and args["p_currency"] == "USD"
     assert args["p_lines"][0]["item_name"] == "Work"
     assert args["p_idempotency_key"].startswith("pricing:")
+
+
+def test_proposal_review_transition_uses_trusted_actor_and_agent_idempotency_key():
+    client = Client()
+    client.rpc_results["transition_business_proposal"] = [{
+        "organization_id": ORG, "id": "proposal-a", "deal_id": "deal-a",
+        "created_by": "employee-author", "current_version": 1,
+        "status": "APPROVED", "pricing_status": "NOT_SUBMITTED", "currency": "USD",
+        "created_at": NOW, "updated_at": NOW, "data": {"title": "Synthetic proposal"},
+    }]
+    client.rows["business_deals"] = [{"organization_id": ORG, "id": "deal-a",
+        "opportunity_id": "opportunity-a", "contact_id": "contact-a", "owner_user_id": ACTOR,
+        "stage": "PROPOSAL_IN_PROGRESS", "status": "open", "created_at": NOW,
+        "updated_at": NOW, "data": {"title": "Synthetic deal"}}]
+    repo = PersistentBusinessRepository(client=client, context=context())
+    proposal = repo.transition_proposal_atomic(
+        "proposal-a", "approve", "Reviewed synthetic scope", "agent-proposal-approval-1"
+    )
+    assert proposal.status.value == "APPROVED"
+    name, args = client.calls[0]
+    assert name == "transition_business_proposal"
+    assert args == {
+        "p_organization_id": ORG, "p_actor_id": ACTOR, "p_proposal_id": "proposal-a",
+        "p_action": "approve", "p_reason": "Reviewed synthetic scope",
+        "p_idempotency_key": "agent-proposal-approval-1",
+    }
+
+
+def test_proposal_ready_transition_uses_atomic_review_rpc_and_agent_idempotency_key():
+    client = Client()
+    client.rpc_results["transition_business_proposal"] = [{
+        "organization_id": ORG, "id": "proposal-a", "deal_id": "deal-a",
+        "created_by": "employee-author", "current_version": 2,
+        "status": "READY_FOR_CLIENT", "pricing_status": "APPROVED", "currency": "USD",
+        "created_at": NOW, "updated_at": NOW, "data": {"title": "Synthetic proposal"},
+    }]
+    client.rows["business_deals"] = [{"organization_id": ORG, "id": "deal-a",
+        "opportunity_id": "opportunity-a", "contact_id": "contact-a", "owner_user_id": ACTOR,
+        "stage": "PROPOSAL_IN_PROGRESS", "status": "open", "created_at": NOW,
+        "updated_at": NOW, "data": {"title": "Synthetic deal"}}]
+    repo = PersistentBusinessRepository(client=client, context=context())
+    proposal = repo.transition_proposal_atomic(
+        "proposal-a", "ready", "Approved for permitted sharing", "agent-proposal-ready-1"
+    )
+    assert proposal.status.value == "READY_FOR_CLIENT"
+    name, args = client.calls[0]
+    assert name == "transition_business_proposal"
+    assert args["p_action"] == "ready"
+    assert args["p_idempotency_key"] == "agent-proposal-ready-1"
+
+
+def test_proposal_objectives_and_milestones_round_trip_through_existing_jsonb_contract():
+    client = Client()
+    client.rows["business_deals"] = [{"organization_id": ORG, "id": "deal-a",
+        "opportunity_id": "opportunity-a", "contact_id": "contact-a", "owner_user_id": ACTOR,
+        "stage": "PROPOSAL_IN_PROGRESS", "status": "open", "created_at": NOW,
+        "updated_at": NOW, "data": {"title": "Synthetic deal"}}]
+    client.rpc_results["create_business_proposal"] = [{
+        "organization_id": ORG, "id": "proposal-a", "deal_id": "deal-a", "created_by": ACTOR,
+        "current_version": 1, "status": "DRAFT", "pricing_status": "NOT_SUBMITTED", "currency": "USD",
+        "created_at": NOW, "updated_at": NOW,
+        "data": {"title": "Synthetic proposal", "objectives": "Reduce manual library checkout work",
+                 "milestones": [{"title": "Catalog workflow", "deliverable": "Approved workflow design",
+                                 "target_date": "2027-01-15"}]},
+    }]
+    repo = PersistentBusinessRepository(client=client, context=context())
+    proposal = ProposalRecord(id="proposal-a", deal_id="deal-a", contact_id="contact-a",
+        project_id="opportunity-a", title="Synthetic proposal", objectives="Reduce manual library checkout work",
+        milestones=[ProposalMilestone(title="Catalog workflow", deliverable="Approved workflow design",
+                                      target_date="2027-01-15")],
+        created_at=NOW, updated_at=NOW)
+    restored = repo.create_proposal(proposal)
+    assert restored.objectives == proposal.objectives
+    assert restored.milestones == proposal.milestones
+    _, args = client.calls[0]
+    assert args["p_snapshot"]["objectives"] == proposal.objectives
+    assert args["p_snapshot"]["milestones"][0]["title"] == "Catalog workflow"
 
 
 def test_runtime_constructs_six_services_on_same_persistent_repository():

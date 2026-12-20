@@ -4,6 +4,7 @@ This module intentionally fails closed when the reviewed membership schema is
 not present. It never derives a role or organization from token metadata.
 """
 
+import os
 import re
 from typing import Any, Dict, List
 
@@ -71,11 +72,11 @@ class SupabaseOrganizationMembershipRepository:
     def profile(self, user_id: str) -> list[dict[str, Any]]:
         return self._query("users", "id,email,full_name,created_at", ("eq", "id", user_id), limit=2)
 
-    def active_memberships(self, user_id: str) -> list[dict[str, Any]]:
-        return self._query(
-            "organization_memberships", "id,organization_id,user_id,role,status",
-            ("eq", "user_id", user_id), ("eq", "status", "active"), limit=2,
-        )
+    def active_memberships(self, user_id: str, organization_id: str | None = None) -> list[dict[str, Any]]:
+        filters = [("eq", "user_id", user_id), ("eq", "status", "active")]
+        if organization_id is not None:
+            filters.append(("eq", "organization_id", organization_id))
+        return self._query("organization_memberships", "id,organization_id,user_id,role,status", *filters, limit=2)
 
     def active_organization(self, organization_id: str) -> list[dict[str, Any]]:
         return self._query(
@@ -116,20 +117,43 @@ class SupabaseOrganizationMembershipRepository:
     def invitations(self, organization_id: str) -> list[dict[str, Any]]:
         # Never select token_digest: raw invitation capabilities are not needed
         # to display the Admin's pending-invitation list.
+        columns = "id,email,role,status,expires_at,created_at"
+        if os.getenv("TEAM_MANAGER_INVITATION_WORKFLOW_ENABLED", "false").strip().lower() == "true":
+            columns += ",team_id"
         return self._query(
             "organization_invitations",
-            "id,email,role,status,expires_at,created_at",
+            columns,
             ("eq", "organization_id", organization_id), limit=100,
         )
 
-    def workforce_settings(self, organization_id: str, user_ids: list[str]) -> list[dict[str, Any]]:
+    def workforce_settings(
+        self, organization_id: str, user_ids: list[str], *, include_skills: bool = False
+    ) -> list[dict[str, Any]]:
         if not user_ids:
             return []
+        columns = "organization_id,user_id,availability,capacity,current_workload,updated_at"
+        if include_skills:
+            columns += ",skills"
         return self._query(
             "organization_workforce_settings",
-            "organization_id,user_id,availability,capacity,current_workload,updated_at",
+            columns,
             ("eq", "organization_id", organization_id), ("in", "user_id", user_ids),
         )
+
+    def workforce_directory(self, context: TrustedBusinessContext) -> list[dict[str, Any]]:
+        """Use the scoped workforce RPC; it restricts Team Managers to managed teams."""
+        if context.role not in {"admin", "team_manager"}:
+            raise ValueError("Workforce management authority is required.")
+        rows = self._rpc("list_organization_workforce", {
+            "p_organization_id": context.organization_id,
+            "p_actor_id": context.user_id,
+        })
+        if not isinstance(rows, list) or any(
+            not isinstance(row, dict) or row.get("organization_id") != context.organization_id
+            for row in rows
+        ):
+            raise RuntimeError("The workforce RPC returned an invalid tenant scope.")
+        return rows
 
     def profiles(self, user_ids: list[str]) -> list[dict[str, Any]]:
         return self._query("users", "id,email,full_name,created_at", ("in", "id", user_ids))
@@ -142,16 +166,27 @@ class SupabaseOrganizationMembershipRepository:
         role: str,
         token_digest: str,
         expires_at: str,
+        team_id: str | None = None,
         correlation_id: str | None = None,
     ) -> str:
         context = self._admin_context(context)
+        if role == "team_manager":
+            if os.getenv("TEAM_MANAGER_INVITATION_WORKFLOW_ENABLED", "false").strip().lower() != "true":
+                raise RuntimeError("Team Manager invitations are not enabled until the reviewed migration is activated.")
+            if not isinstance(team_id, str) or not team_id.strip():
+                raise ValueError("A Team Manager invitation must be bound to an active team.")
+            rpc_name = "create_organization_team_manager_invitation"
+        else:
+            if team_id is not None:
+                raise ValueError("Only Team Manager invitations can include a team.")
+            rpc_name = "create_organization_invitation"
         response = self._rpc(
-            "create_organization_invitation",
+            rpc_name,
             {
                 "p_organization_id": context.organization_id,
                 "p_actor_user_id": context.user_id,
                 "p_email": email,
-                "p_role": role,
+                **({"p_team_id": team_id} if role == "team_manager" else {"p_role": role}),
                 "p_token_digest": token_digest,
                 "p_expires_at": expires_at,
                 "p_correlation_id": correlation_id,
@@ -170,8 +205,13 @@ class SupabaseOrganizationMembershipRepository:
             raise ValueError("A valid invitation digest is required.")
         if not isinstance(auth_user_id, str) or not auth_user_id.strip():
             raise ValueError("A verified Auth identity is required.")
+        accept_rpc = (
+            "accept_organization_invitation_with_team_assignment"
+            if os.getenv("TEAM_MANAGER_INVITATION_WORKFLOW_ENABLED", "false").strip().lower() == "true"
+            else "accept_organization_invitation"
+        )
         response = self._rpc(
-            "accept_organization_invitation",
+            accept_rpc,
             {
                 "p_token_digest": token_digest,
                 "p_auth_user_id": auth_user_id,
@@ -205,6 +245,42 @@ class SupabaseOrganizationMembershipRepository:
             response = response[0]
         if not isinstance(response, dict) or response.get("organization_id") != context.organization_id or response.get("user_id") != user_id:
             raise RuntimeError("Workforce settings RPC returned an invalid result.")
+        return response
+
+    def set_workforce_profile(
+        self,
+        *,
+        context: TrustedBusinessContext,
+        user_id: str,
+        availability: str,
+        capacity: int,
+        skills: list[str] | None,
+    ) -> dict[str, Any]:
+        """Save an Admin/managed-team profile through the audited candidate RPC."""
+        if context.role not in {"admin", "team_manager"}:
+            raise ValueError("Workforce management authority is required.")
+        if availability not in {"available", "unavailable"} or not isinstance(capacity, int) or capacity < 0:
+            raise ValueError("Workforce settings are invalid.")
+        if skills is not None and (not isinstance(skills, list) or len(skills) > 30 or any(
+            not isinstance(skill, str) or not skill.strip() or len(skill.strip()) > 60
+            for skill in skills
+        )):
+            raise ValueError("Employee skills are invalid.")
+        response = self._rpc(
+            "set_organization_workforce_profile",
+            {
+                "p_organization_id": context.organization_id,
+                "p_actor_id": context.user_id,
+                "p_user_id": user_id,
+                "p_availability": availability,
+                "p_capacity": capacity,
+                "p_skills": skills,
+            },
+        )
+        if isinstance(response, list) and len(response) == 1:
+            response = response[0]
+        if not isinstance(response, dict) or response.get("organization_id") != context.organization_id or response.get("user_id") != user_id:
+            raise RuntimeError("Workforce profile RPC returned an invalid result.")
         return response
 
     def change_membership(
@@ -311,8 +387,8 @@ def _require_active_organization(repository: SupabaseOrganizationMembershipRepos
         )
 
 
-def resolve_membership_context(client: Any, user_id: str) -> Dict[str, Any]:
-    """Load a safe profile and exactly one active membership for this user."""
+def resolve_membership_context(client: Any, user_id: str, organization_id: str | None = None) -> Dict[str, Any]:
+    """Load a safe profile and one active membership, optionally for a trusted tenant scope."""
     repository = _repository(client)
     try:
         profiles = repository.profile(user_id)
@@ -323,7 +399,7 @@ def resolve_membership_context(client: Any, user_id: str) -> Dict[str, Any]:
         ):
             raise HTTPException(status_code=403, detail="An active user profile is required.")
 
-        memberships = repository.active_memberships(user_id)
+        memberships = repository.active_memberships(user_id) if organization_id is None else repository.active_memberships(user_id, organization_id)
     except HTTPException:
         raise
     except Exception as exc:

@@ -1,6 +1,7 @@
 
 import sys
 from pathlib import Path
+from datetime import datetime
 from unittest.mock import Mock
 
 import pytest
@@ -16,6 +17,13 @@ def reset_scheduler():
     scheduler_module.stop_scheduler()
     yield
     scheduler_module.stop_scheduler()
+
+
+@pytest.fixture(autouse=True)
+def use_existing_provider_configuration_for_mocked_scheduler_tests(monkeypatch):
+    # The scheduled job intentionally validates provider configuration before
+    # calling the mocked pipeline; no provider request is made by these tests.
+    monkeypatch.setenv("SCRAPING_PROVIDER", "scraperapi")
 
 
 def test_scheduler_module_does_not_start_automatically():
@@ -172,6 +180,33 @@ def test_scheduled_job_returns_pipeline_result():
         pipeline.assert_called_once()
     finally:
         scheduler_module.run_truelancer_pipeline = original
+
+
+def test_one_time_schedule_uses_explicit_timezone_aware_run_timestamp():
+    now = datetime.fromisoformat("2026-12-19T10:00:00+05:30")
+    run_at = "2030-01-02T09:00:00+05:30"
+    actual = scheduler_module.calculate_next_run_time(
+        {"frequency": "once", "run_at": run_at, "timezone": "Asia/Kolkata"},
+        reference_time=now,
+    )
+    assert actual == datetime.fromisoformat(run_at).astimezone(scheduler_module.dt_timezone.utc)
+
+
+def test_one_time_schedule_does_not_recur_after_its_due_time():
+    now = datetime.fromisoformat("2026-12-19T10:00:00+05:30")
+    trigger = scheduler_module.build_trigger_for_schedule(
+        {"frequency": "once", "run_at": "2026-12-19T09:00:00+05:30", "timezone": "Asia/Kolkata"}
+    )
+    first = trigger.get_next_fire_time(None, now)
+    assert first == datetime.fromisoformat("2026-12-19T09:00:00+05:30")
+    assert trigger.get_next_fire_time(first, now) is None
+
+
+def test_one_time_schedule_rejects_timezone_naive_run_timestamp():
+    with pytest.raises(ValueError, match="timezone offset"):
+        scheduler_module.build_trigger_for_schedule(
+            {"frequency": "once", "run_at": "2030-01-02T09:00:00", "timezone": "Asia/Kolkata"}
+        )
 
 
 # ---------------------------------------------------------------------------

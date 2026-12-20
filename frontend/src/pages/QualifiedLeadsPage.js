@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { EmptyState, LoadingState, StatusBanner } from '../components/FeedbackStates';
+import useBusinessDataRefresh from '../hooks/useBusinessDataRefresh';
 import {
   MOCK_QUALIFICATION_LABEL,
   QUALIFICATION_STATUS_OPTIONS,
@@ -12,9 +13,44 @@ const STATUS_BADGE_CLASS = {
   disqualified: 'badge-danger',
 };
 
+const QUALIFICATION_SERVICES = [
+  ['web_development', 'Website and web application development'],
+  ['mobile_applications', 'Mobile applications'],
+  ['custom_software', 'Custom software and business systems'],
+  ['saas_development', 'SaaS development'],
+  ['ai_ml', 'AI and machine learning'],
+  ['ui_ux', 'UI/UX design'],
+];
+const APPROVED_WEIGHTS = {
+  service_fit: 25, technology_fit: 15, commercial_potential: 20,
+  client_quality: 15, market_potential: 10, engagement_potential: 10, feasibility: 5,
+};
+const DEFAULT_RULES = {
+  allowed_services: QUALIFICATION_SERVICES.map(([key]) => key),
+  priority_bands: { high: 80, medium: 65, low: 50 },
+  minimum_qualification_score: 65,
+  minimum_description_chars: 40,
+  reject_expired: true,
+};
+
+function qualificationRulesFor(configuration) {
+  const rules = configuration?.mandatory_eligibility_rules || {};
+  return {
+    ...DEFAULT_RULES,
+    ...rules,
+    allowed_services: Array.isArray(rules.allowed_services) ? rules.allowed_services : [...DEFAULT_RULES.allowed_services],
+    priority_bands: { ...DEFAULT_RULES.priority_bands, ...(rules.priority_bands || {}) },
+  };
+}
+
 function PersistentQualifiedLeadsPage({ api, currentUser, onInspectProject }) {
   const [rows, setRows] = useState([]);
   const [configuration, setConfiguration] = useState(null);
+  const [configurationWriteAvailable, setConfigurationWriteAvailable] = useState(false);
+  const [editingConfiguration, setEditingConfiguration] = useState(false);
+  const [configurationDraft, setConfigurationDraft] = useState(DEFAULT_RULES);
+  const [configurationEnabledDraft, setConfigurationEnabledDraft] = useState(false);
+  const [savingConfiguration, setSavingConfiguration] = useState(false);
   const [filter, setFilter] = useState('approved');
   const [search, setSearch] = useState('');
   const [selected, setSelected] = useState(null);
@@ -48,6 +84,7 @@ function PersistentQualifiedLeadsPage({ api, currentUser, onInspectProject }) {
       try {
         const result = await api.get('/platforms/qualification/config');
         setConfiguration(result?.configuration || null);
+        setConfigurationWriteAvailable(result?.configuration_write_available === true);
       } catch (requestError) {
         setConfiguration(null);
         setError(requestError?.message || 'Qualification configuration is unavailable.');
@@ -61,12 +98,14 @@ function PersistentQualifiedLeadsPage({ api, currentUser, onInspectProject }) {
     setError(requestError?.message || 'Qualified opportunities are unavailable.');
     setLoading(false);
   }); }, [refresh]);
+  useBusinessDataRefresh(refresh, ['projects', 'qualified', 'dashboard', 'discovery']);
 
   const visible = useMemo(() => rows.filter((row) => {
     if (filter !== 'all' && row.qualifying_status !== filter) return false;
     const query = search.trim().toLowerCase();
     return !query || `${row.title || ''} ${row.description || ''} ${row.project_type || ''}`.toLowerCase().includes(query);
   }), [rows, filter, search]);
+  const pendingCount = rows.filter((row) => row.qualifying_status === 'pending').length;
 
   const loadHistory = async (row) => {
     setSelected(row);
@@ -126,6 +165,48 @@ function PersistentQualifiedLeadsPage({ api, currentUser, onInspectProject }) {
     } finally { setBusy(false); }
   };
 
+  const beginConfigurationEdit = () => {
+    setConfigurationDraft(qualificationRulesFor(configuration));
+    setConfigurationEnabledDraft(configuration?.enabled === true);
+    setEditingConfiguration(true);
+    setError('');
+    setNotice('');
+  };
+
+  const saveConfiguration = async (event) => {
+    event.preventDefault();
+    if (!configurationWriteAvailable || currentUser?.role !== 'admin') return;
+    if (!configurationDraft.allowed_services.length) {
+      setError('Select at least one supported service.');
+      return;
+    }
+    setSavingConfiguration(true);
+    setError('');
+    setNotice('');
+    try {
+      const idempotencyKey = window.crypto?.randomUUID?.()
+        || `rubric-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+      const result = await api.put('/platforms/qualification/config', {
+        expected_version: configuration?.version || 0,
+        mandatory_eligibility_rules: configurationDraft,
+        commercial_scoring_weights: APPROVED_WEIGHTS,
+        enabled: configurationEnabledDraft,
+        idempotency_key: idempotencyKey,
+      });
+      if (!result?.configuration || !Number.isInteger(result.configuration.version)) {
+        throw new Error('The server did not confirm the saved qualification configuration.');
+      }
+      setConfiguration(result.configuration);
+      setConfigurationWriteAvailable(true);
+      setEditingConfiguration(false);
+      setNotice(`Qualification criteria saved as version ${result.configuration.version}${result.configuration.enabled ? ' and enabled' : ' (disabled)'}.`);
+    } catch (requestError) {
+      setError(requestError?.message || 'Qualification criteria were not saved.');
+    } finally {
+      setSavingConfiguration(false);
+    }
+  };
+
   const admin = currentUser?.role === 'admin';
   return <div className="page-stack" data-testid="persistent-qualified-leads">
     <section className="panel">
@@ -135,12 +216,49 @@ function PersistentQualifiedLeadsPage({ api, currentUser, onInspectProject }) {
         <div className="form-group"><label htmlFor="qualified-status">Qualification status</label><select id="qualified-status" value={filter} onChange={(event) => setFilter(event.target.value)}><option value="approved">Approved</option><option value="pending">Pending review</option><option value="rejected">Rejected</option><option value="all">All</option></select></div>
         <div className="form-group"><label htmlFor="qualified-search">Search</label><input id="qualified-search" value={search} onChange={(event) => setSearch(event.target.value)} /></div>
       </div>
-      {admin && <div role="status" className="muted-text">{configuration?.enabled ? <>
-        <p>Qualification configuration v{configuration.version} is enabled. Evaluation writes remain controlled by the atomic persistence gate.</p>
-        <details><summary>Configured rubric and eligibility rules</summary><pre>{JSON.stringify({ mandatory_eligibility_rules: configuration.mandatory_eligibility_rules, commercial_scoring_weights: configuration.commercial_scoring_weights }, null, 2)}</pre></details>
-      </> : 'No enabled organization qualification configuration is available. Evaluations remain pending and configuration changes remain subject to the production write gate.'}</div>}
+      {admin && <section className="business-record" aria-label="Qualification criteria">
+        <div className="panel-header"><div><strong>Organization qualification criteria</strong>
+          <p className="muted-text">{configuration?.enabled ? `Version ${configuration.version} is enabled.` : 'No enabled rubric is active. Opportunities remain pending until an Admin saves and enables a valid configuration.'}</p></div>
+          {configurationWriteAvailable && <button type="button" className="secondary-btn" onClick={beginConfigurationEdit} disabled={editingConfiguration || savingConfiguration}>{configuration ? 'Edit criteria' : 'Configure criteria'}</button>}
+        </div>
+        {!configurationWriteAvailable && <p className="muted-text" role="status">Configuration writes are unavailable until the reviewed atomic qualification persistence gate is enabled.</p>}
+        {configuration && <>
+          <h4>Supported services</h4><ul>{(configuration.mandatory_eligibility_rules?.allowed_services || []).map((service) => <li key={service}>{QUALIFICATION_SERVICES.find(([key]) => key === service)?.[1] || service}</li>)}</ul>
+          <p>Minimum score: {configuration.mandatory_eligibility_rules?.minimum_qualification_score ?? 'not configured'}/100 · Minimum description: {configuration.mandatory_eligibility_rules?.minimum_description_chars ?? 'not configured'} characters · Expired projects: rejected</p>
+          <p>Priority bands: High {configuration.mandatory_eligibility_rules?.priority_bands?.high ?? '—'}+, Medium {configuration.mandatory_eligibility_rules?.priority_bands?.medium ?? '—'}+, Low {configuration.mandatory_eligibility_rules?.priority_bands?.low ?? '—'}+</p>
+          <h4>Commercial scoring weights</h4><ul>{Object.entries(configuration.commercial_scoring_weights || {}).map(([name, weight]) => <li key={name}>{name.replaceAll('_', ' ')}: {weight} points</li>)}</ul>
+        </>}
+        {editingConfiguration && <form onSubmit={saveConfiguration} aria-label="Edit qualification criteria">
+          <fieldset><legend>Services evaluated for this organization</legend>
+            {QUALIFICATION_SERVICES.map(([key, label]) => <label key={key} className="checkbox-row"><input type="checkbox" checked={configurationDraft.allowed_services.includes(key)} onChange={(event) => setConfigurationDraft((current) => ({ ...current, allowed_services: event.target.checked ? [...current.allowed_services, key] : current.allowed_services.filter((value) => value !== key) }))} />{label}</label>)}
+          </fieldset>
+          <div className="filters-grid-advanced">
+            <div className="form-group"><label htmlFor="qualification-minimum-score">Minimum qualification score</label><input id="qualification-minimum-score" type="number" min="0" max="100" required value={configurationDraft.minimum_qualification_score} onChange={(event) => setConfigurationDraft((current) => ({ ...current, minimum_qualification_score: Number(event.target.value) }))} /></div>
+            <div className="form-group"><label htmlFor="qualification-minimum-description">Minimum description length</label><input id="qualification-minimum-description" type="number" min="20" max="12000" required value={configurationDraft.minimum_description_chars} onChange={(event) => setConfigurationDraft((current) => ({ ...current, minimum_description_chars: Number(event.target.value) }))} /></div>
+            {['high', 'medium', 'low'].map((band) => <div className="form-group" key={band}><label htmlFor={`qualification-band-${band}`}>{band[0].toUpperCase() + band.slice(1)} priority threshold</label><input id={`qualification-band-${band}`} type="number" min="0" max="100" required value={configurationDraft.priority_bands[band]} onChange={(event) => setConfigurationDraft((current) => ({ ...current, priority_bands: { ...current.priority_bands, [band]: Number(event.target.value) } }))} /></div>)}
+          </div>
+          <label className="checkbox-row"><input type="checkbox" checked readOnly disabled />Expired, closed, cancelled, or awarded listings are ineligible.</label>
+          <label className="checkbox-row"><input type="checkbox" checked={configurationEnabledDraft} onChange={(event) => setConfigurationEnabledDraft(event.target.checked)} />Enable this qualification rubric for this organization</label>
+          <p className="muted-text">Commercial weights stay at the approved 100-point model. The server validates score bands, thresholds, version and organization authorization before saving.</p>
+          <div className="business-module-actions"><button type="submit" className="primary-btn" disabled={savingConfiguration}>{savingConfiguration ? 'Saving criteria…' : 'Save criteria'}</button><button type="button" className="secondary-btn" onClick={() => setEditingConfiguration(false)} disabled={savingConfiguration}>Cancel</button></div>
+        </form>}
+      </section>}
       <StatusBanner type="error" message={error} /><StatusBanner type="success" message={notice} />
-      {loading ? <LoadingState message="Loading organization opportunities..." /> : visible.length === 0 ? <EmptyState message="No opportunities match this qualification filter." /> : <div className="business-record-list">{visible.map((row) => <article className="business-record" key={row.id}>
+      {loading ? <LoadingState message="Loading organization opportunities..." /> : visible.length === 0 ? <EmptyState
+        message={search.trim()
+          ? 'No opportunities match your search in this status.'
+          : filter === 'approved' && pendingCount > 0
+            ? `No approved opportunities yet. ${pendingCount} ${pendingCount === 1 ? 'opportunity is' : 'opportunities are'} pending review.`
+            : filter === 'approved'
+              ? 'No approved opportunities are available yet.'
+              : filter === 'pending'
+                ? 'No opportunities are pending review.'
+                : filter === 'rejected'
+                  ? 'No rejected opportunities are available.'
+                  : 'No organization opportunities are available yet.'}
+        actionLabel={search.trim() ? 'Clear search' : filter === 'approved' && pendingCount > 0 ? 'Review pending opportunities' : undefined}
+        onAction={search.trim() ? () => setSearch('') : filter === 'approved' && pendingCount > 0 ? () => setFilter('pending') : undefined}
+      /> : <div className="business-record-list">{visible.map((row) => <article className="business-record" key={row.id}>
         <div><strong>{row.title || 'Untitled opportunity'}</strong><p className="muted-text">{row.eligibility_status || 'eligibility not evaluated'} · {row.qualifying_status || 'pending'} · {row.qualification_score == null ? 'score unavailable' : `${row.qualification_score}/100`} · config {row.qualification_config_version || '—'}</p><p>{row.qualification_reason || 'No qualification explanation is available yet.'}</p></div>
         <div className="business-module-actions"><button type="button" className="secondary-btn" onClick={() => onInspectProject?.(row)}>Details</button><button type="button" className="secondary-btn" onClick={() => loadHistory(row)}>History</button>{admin && <button type="button" className="primary-btn" disabled={busy || !configuration?.enabled} onClick={() => evaluate(row)}>Evaluate</button>}</div>
       </article>)}</div>}

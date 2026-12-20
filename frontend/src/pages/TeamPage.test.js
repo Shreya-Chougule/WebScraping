@@ -35,11 +35,12 @@ test('Admin can create a manual invitation without an email-send action', async 
   expect(screen.getByLabelText('One-time invitation link')).toHaveValue(`${window.location.origin}/#invite=${'a'.repeat(43)}`);
 });
 
-function persistentTeamApi() {
+function persistentTeamApi({ teamManagerInvitationsEnabled = false } = {}) {
   const directory = {
     teams: [{ id: 'team-1', name: 'Engineering', status: 'active' }],
     memberships: [],
     writes_enabled: true,
+    team_manager_invitations_enabled: teamManagerInvitationsEnabled,
   };
   const member = { membership_id: 'membership-1', user_id: 'user-1', email: 'employee@example.test', full_name: 'Employee', role: 'employee', status: 'active' };
   return {
@@ -59,6 +60,21 @@ function persistentTeamApi() {
     delete: jest.fn(async () => ({})),
   };
 }
+
+test('Admin can issue a Team Manager invitation bound to a selected active team when enabled', async () => {
+  const api = persistentTeamApi({ teamManagerInvitationsEnabled: true });
+  render(<TeamPage api={api} currentUser={{ role: 'admin' }} formatTimestamp={() => 'date'} />);
+
+  fireEvent.change(await screen.findByLabelText('Email address'), { target: { value: 'manager@example.test' } });
+  fireEvent.change(screen.getByLabelText('Organization role'), { target: { value: 'team_manager' } });
+  fireEvent.change(await screen.findByLabelText('Managed team'), { target: { value: 'team-1' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Create invitation' }));
+
+  await waitFor(() => expect(api.post).toHaveBeenCalledWith('/teams/invitations', {
+    email: 'manager@example.test', role: 'team_manager', team_id: 'team-1',
+  }));
+  expect(await screen.findByText(/no email was sent/i)).toBeInTheDocument();
+});
 
 test('Admin can change a non-Admin membership only to a role with supported access', async () => {
   const api = adminApi();
@@ -82,6 +98,50 @@ test('Admin can update availability and capacity without lowering below current 
   const capacityInput = screen.getByLabelText('Capacity for employee@example.test');
   fireEvent.click(within(capacityInput.closest('tr')).getByRole('button', { name: 'Save' }));
   await waitFor(() => expect(api.put).toHaveBeenCalledWith('/teams/workforce/user-1', { availability: 'available', capacity: 5 }));
+});
+
+test('Admin can update verified skills through the migration-gated workforce API', async () => {
+  const api = adminApi();
+  api.get.mockImplementation(async (path) => {
+    if (path === '/teams/my-membership') return { organization_id: 'org-a', role: 'admin', managed_team_ids: [], member_team_ids: [], accessible_teams: [] };
+    if (path === '/teams/memberships') return [{ membership_id: 'mem-1', user_id: 'user-1', email: 'employee@example.test', full_name: 'Employee', role: 'employee', status: 'active' }];
+    if (path === '/teams/invitations') return [];
+    if (path === '/teams/workforce') return [{ user_id: 'user-1', email: 'employee@example.test', full_name: 'Employee', availability: 'available', capacity: 4, current_workload: 1, skills: ['Python'], skills_enabled: true }];
+    if (path === '/teams/manage') return { teams: [], memberships: [], writes_enabled: false };
+    throw new Error(`Unexpected GET ${path}`);
+  });
+
+  render(<TeamPage api={api} currentUser={{ role: 'admin' }} />);
+  expect(await screen.findByText('Python', { selector: '.skill-tag' })).toBeInTheDocument();
+  expect(screen.getByRole('progressbar', { name: 'Workload for Employee' })).toHaveAttribute('max', '4');
+  expect(screen.getByText('1 of 4 assignments')).toBeInTheDocument();
+  const input = await screen.findByLabelText('Comma-separated verified skills for employee@example.test');
+  fireEvent.change(input, { target: { value: 'Python, React' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Save skills' }));
+  await waitFor(() => expect(api.put).toHaveBeenCalledWith('/teams/workforce/user-1', {
+    availability: 'available', capacity: 4, skills: ['Python', 'React'],
+  }));
+  expect(await screen.findByText(/availability, capacity and verified skills updated/i)).toBeInTheDocument();
+});
+
+test('Team Manager receives only the managed-team workforce view and can update an employee profile', async () => {
+  const api = adminApi();
+  api.get.mockImplementation(async (path) => {
+    if (path === '/teams/my-membership') return { organization_id: 'org-a', role: 'team_manager', managed_team_ids: ['team-a'], member_team_ids: [], accessible_teams: [] };
+    if (path === '/teams/workforce') return [{ user_id: 'employee-a', email: 'a@example.test', full_name: 'Employee A', availability: 'available', capacity: 3, current_workload: 1, skills: ['React'], skills_enabled: true }];
+    throw new Error(`Unexpected GET ${path}`);
+  });
+  render(<TeamPage api={api} currentUser={{ role: 'team_manager' }} />);
+
+  expect(await screen.findByText(/Only active employees in your managed teams are returned/i)).toBeInTheDocument();
+  expect(await screen.findByText('Employee A')).toBeInTheDocument();
+  expect(api.get).not.toHaveBeenCalledWith('/teams/memberships');
+  expect(api.get).not.toHaveBeenCalledWith('/teams/invitations');
+  fireEvent.change(screen.getByLabelText('Availability for a@example.test'), { target: { value: 'unavailable' } });
+  expect(screen.getByLabelText('Availability for a@example.test')).toHaveValue('unavailable');
+  expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled();
+  fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+  await waitFor(() => expect(api.put).toHaveBeenCalledWith('/teams/workforce/employee-a', { availability: 'unavailable', capacity: 3 }));
 });
 
 test('Viewer sees read-only membership scope and no organization mutation controls', async () => {

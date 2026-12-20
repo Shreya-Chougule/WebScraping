@@ -258,7 +258,11 @@ def test_truelancer_and_manual_platforms_evaluate_all_six_capabilities_separatel
 
     truelancer = registry.get("truelancer")
     assert truelancer is not None
+    # The owner has approved bounded public discovery through ScraperAPI.
+    # Runtime provider and server gates remain independent.
     assert truelancer.supports_automated_discovery() is True
+    assert truelancer.profile.capabilities.is_automated("discover_opportunities") is True
+    assert truelancer.profile.compliance.allows_automated_discovery is True
     assert truelancer.profile.integration_status == IntegrationStatus.CONNECTED
     assert (
         truelancer.profile.capabilities.discover_opportunities
@@ -323,12 +327,21 @@ def test_truelancer_production_adapter_requires_scraperapi_configuration(monkeyp
         adapter.discover(max_pages=1)
 
 
-def test_truelancer_production_adapter_is_disabled_until_explicit_activation(monkeypatch):
+def test_truelancer_adapter_obeys_server_activation_gate(monkeypatch):
     from src.scraperapi_provider import ScraperAPIConfigError
     monkeypatch.setenv("TRUELANCER_AUTOMATED_DISCOVERY_ENABLED", "false")
     monkeypatch.setenv("SCRAPING_PROVIDER", "scraperapi")
     monkeypatch.setenv("SCRAPER_API_KEY", "synthetic-not-used")
-    with pytest.raises(ScraperAPIConfigError, match="target-platform permission is unconfirmed"):
+    with pytest.raises(ScraperAPIConfigError, match="disabled by server configuration"):
+        TruelancerAdapter().discover(max_pages=1)
+
+
+def test_truelancer_adapter_stays_blocked_without_scraperapi_provider_configuration(monkeypatch):
+    from src.scraperapi_provider import ScraperAPIConfigError
+    monkeypatch.setenv("TRUELANCER_AUTOMATED_DISCOVERY_ENABLED", "true")
+    monkeypatch.setenv("SCRAPING_PROVIDER", "scraperapi")
+    monkeypatch.delenv("SCRAPER_API_KEY", raising=False)
+    with pytest.raises(ScraperAPIConfigError, match="provider is unavailable"):
         TruelancerAdapter().discover(max_pages=1)
 
 

@@ -1,0 +1,9 @@
+{
+  "name": "scrapescout-batch-h-browser-tests",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Authenticated Playwright tests for the isolated Batch H integration runtime",
+  "devDependencies": {
+    "@playwright/test": "1.66.0"
+  }
+}

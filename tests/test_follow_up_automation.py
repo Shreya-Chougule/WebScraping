@@ -416,6 +416,37 @@ def test_approved_manual_follow_up_executes_as_manual_sent():
     )
 
 
+def test_due_follow_up_worker_processes_approved_manual_task_once_without_external_dispatch():
+    _, comm, followups, _ = build_harness()
+    contact = create_contact(comm)
+    confirm_outbound(comm.repository, "proj-001", contact.id)
+    due = datetime.now(timezone.utc) - timedelta(seconds=1)
+    record = followups.create_follow_up(FollowUpCreate(
+        project_id="proj-001", contact_id=contact.id, due_at=due,
+        mode=FollowUpMode.MANUAL, stage=1,
+        channel=CommunicationChannel.EMAIL,
+        body="Synthetic manual-review follow-up.",
+    ))
+    approved = followups.approve_follow_up(
+        record.id,
+        FollowUpApproveRequest(execute=False),
+        context=TrustedBusinessContext(
+            user_id="emp-1", organization_id="org-1", membership_id="membership-1",
+            role="employee", team_ids=frozenset(),
+        ),
+    )
+    assert approved.status == FollowUpStatus.PENDING
+    assert approved.approved_at is not None
+
+    result = followups.execute_due_follow_ups()
+
+    assert result.total == 1
+    assert result.follow_ups[0].id == record.id
+    assert result.follow_ups[0].status == FollowUpStatus.SENT
+    assert comm.delivery_adapters[CommunicationChannel.EMAIL].sent_log == []
+    assert followups.execute_due_follow_ups().total == 0
+
+
 def test_follow_up_approval_rejects_viewer():
     _, comm, followups, _ = build_harness()
     contact = create_contact(comm)
@@ -680,3 +711,14 @@ def test_active_escalation_is_deduplicated():
         actor_user_id="emp-1",
     )
     assert resolved.resolution == "Issue resolved."
+
+
+def test_escalation_role_selection_requires_trusted_recipient_resolution():
+    _, _, followups, _ = build_harness()
+    with pytest.raises(FollowUpAuthorizationError, match="trusted organization recipient resolver"):
+        followups.create_escalation(EscalationCreate(
+            reason=EscalationReason.OVERDUE_FOLLOW_UP,
+            project_id="proj-001",
+            recipient_role="team_manager",
+            idempotency_key="manager-role-requires-trusted-resolver",
+        ))

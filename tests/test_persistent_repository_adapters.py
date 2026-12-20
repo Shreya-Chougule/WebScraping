@@ -185,6 +185,103 @@ def test_chat_application_source_references_are_persisted_and_tenant_validated()
     assert ("organization_opportunity_associations", (("organization_id", "org-a"),)) in client.queries
 
 
+def test_chat_repository_persists_private_intake_source_with_tenant_and_actor_scope():
+    now = datetime.now(timezone.utc)
+    client = _Client(
+        rows={
+            "assistant_conversations": [{
+                "id": "conversation-a", "organization_id": "org-a", "user_id": "actor-a",
+                "created_at": now, "updated_at": now,
+            }],
+            "manual_opportunity_intakes": [{
+                "id": "intake-a", "organization_id": "org-a", "submitted_by": "actor-a",
+                "status": "pending_review",
+            }],
+        },
+        responses={"append_assistant_message": {
+            "id": "message-a", "organization_id": "org-a",
+            "conversation_id": "conversation-a", "user_id": "actor-a",
+            "role": "assistant", "content": "Today’s discovered listing is Sample project.",
+            "created_at": now,
+            "metadata": {
+                "application_source_ids": ["intake-a"],
+                "application_source_types": {"intake-a": "private_intake"},
+            },
+        }},
+    )
+    repository = ContextBoundSupabaseChatRepository(client, _context())
+    stored = repository.add_message(ChatMessage(
+        id="message-a", conversation_id="conversation-a", role=MessageRole.ASSISTANT,
+        content="Today’s discovered listing is Sample project.", created_at=now,
+        application_source_ids=["intake-a"],
+        application_source_types={"intake-a": "private_intake"},
+    ))
+
+    assert stored.application_source_ids == ["intake-a"]
+    name, params = client.calls[-1]
+    assert name == "append_assistant_message"
+    assert params["p_metadata"]["application_source_types"] == {"intake-a": "private_intake"}
+    assert ("manual_opportunity_intakes", (("organization_id", "org-a"),)) in client.queries
+
+
+def test_chat_repository_rejects_private_intake_source_from_another_submitter():
+    now = datetime.now(timezone.utc)
+    client = _Client(rows={
+        "assistant_conversations": [{
+            "id": "conversation-a", "organization_id": "org-a", "user_id": "actor-a",
+            "created_at": now, "updated_at": now,
+        }],
+        "manual_opportunity_intakes": [{
+            "id": "intake-other", "organization_id": "org-a", "submitted_by": "actor-b",
+            "status": "pending_review",
+        }],
+    })
+    repository = ContextBoundSupabaseChatRepository(client, _context("employee"))
+
+    with pytest.raises(PermissionError, match="accessible"):
+        repository.add_message(ChatMessage(
+            id="message-a", conversation_id="conversation-a", role=MessageRole.ASSISTANT,
+            content="A private listing.", created_at=now,
+            application_source_ids=["intake-other"],
+            application_source_types={"intake-other": "private_intake"},
+        ))
+    assert client.calls == []
+    assert ("manual_opportunity_intakes", (("organization_id", "org-a"), ("submitted_by", "actor-a"))) in client.queries
+
+
+def test_chat_repository_persists_notification_source_only_for_current_recipient():
+    now = datetime.now(timezone.utc)
+    client = _Client(
+        rows={
+            "assistant_conversations": [{
+                "id": "conversation-a", "organization_id": "org-a", "user_id": "actor-a",
+                "created_at": now, "updated_at": now,
+            }],
+            "business_notification_recipients": [{
+                "event_id": "event-a", "organization_id": "org-a", "user_id": "actor-a",
+            }],
+        },
+        responses={"append_assistant_message": {
+            "id": "message-a", "organization_id": "org-a",
+            "conversation_id": "conversation-a", "user_id": "actor-a",
+            "role": "assistant", "content": "One unread notice.", "created_at": now,
+            "metadata": {
+                "application_source_ids": ["event-a"],
+                "application_source_types": {"event-a": "notification"},
+            },
+        }},
+    )
+    repository = ContextBoundSupabaseChatRepository(client, _context("viewer"))
+    stored = repository.add_message(ChatMessage(
+        id="message-a", conversation_id="conversation-a", role=MessageRole.ASSISTANT,
+        content="One unread notice.", created_at=now, application_source_ids=["event-a"],
+        application_source_types={"event-a": "notification"},
+    ))
+
+    assert stored.application_source_ids == ["event-a"]
+    assert ("business_notification_recipients", (("organization_id", "org-a"), ("user_id", "actor-a"))) in client.queries
+
+
 def test_chat_repository_rejects_cross_tenant_application_source_reference():
     now = datetime.now(timezone.utc)
     client = _Client(
@@ -203,7 +300,7 @@ def test_chat_repository_rejects_cross_tenant_application_source_reference():
         id="message-a", conversation_id="conversation-a", role=MessageRole.ASSISTANT,
         content="A message", created_at=now, application_source_ids=["opportunity-other"],
     )
-    with pytest.raises(PermissionError, match="organization-owned"):
+    with pytest.raises(PermissionError, match="active organization and role scope"):
         repository.add_message(message)
     assert client.calls == []
 
@@ -218,7 +315,10 @@ def test_persistent_chat_history_hydrates_application_and_knowledge_source_ids()
         "assistant_messages": [{
             "id": "message-a", "organization_id": "org-a", "conversation_id": "conversation-a",
             "user_id": "actor-a", "role": "assistant", "content": "Synthetic grounded answer",
-            "created_at": now, "metadata": {"application_source_ids": ["association-a"]},
+            "created_at": now, "metadata": {
+                "application_source_ids": ["association-a"],
+                "application_source_types": {"association-a": "opportunity"},
+            },
         }],
         "assistant_message_sources": [{
             "organization_id": "org-a", "message_id": "message-a",
@@ -231,6 +331,7 @@ def test_persistent_chat_history_hydrates_application_and_knowledge_source_ids()
 
     assert len(history) == 1
     assert history[0].application_source_ids == ["association-a"]
+    assert history[0].application_source_types == {"association-a": "opportunity"}
     assert history[0].knowledge_source_ids == ["version-a"]
     detail = ConversationDetailResponse(
         conversation=repository.get_conversation("conversation-a"), messages=history

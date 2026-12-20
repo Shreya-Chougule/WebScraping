@@ -2,6 +2,7 @@
 
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
+import json
 import threading
 import uuid
 from typing import Any, Dict, Iterable, List, Optional
@@ -357,7 +358,12 @@ class ProposalService:
             "title": proposal.title,
             "description": proposal.description or "",
             "scope_of_work": proposal.scope_of_work or "",
+            "objectives": proposal.objectives or "",
             "deliverables": proposal.deliverables or "",
+            "milestones": json.dumps(
+                [item.model_dump(mode="json") for item in proposal.milestones],
+                sort_keys=True, separators=(",", ":"),
+            ),
             "assumptions": proposal.assumptions or "",
             "exclusions": proposal.exclusions or "",
             "estimated_timeline": proposal.estimated_timeline or "",
@@ -400,7 +406,9 @@ class ProposalService:
                 title=payload.title,
                 description=payload.description,
                 scope_of_work=payload.scope_of_work,
+                objectives=payload.objectives,
                 deliverables=payload.deliverables,
+                milestones=payload.milestones,
                 assumptions=payload.assumptions,
                 exclusions=payload.exclusions,
                 estimated_timeline=payload.estimated_timeline,
@@ -483,50 +491,44 @@ class ProposalService:
             if "currency" in updates and updates["currency"] is not None:
                 updates["currency"] = self._currency(updates["currency"])
 
-            needs_new_version = proposal.status in {
-                ProposalStatus.APPROVED,
-                ProposalStatus.READY_FOR_CLIENT,
-                ProposalStatus.SHARED,
-                ProposalStatus.PENDING_APPROVAL,
-            }
             now = datetime.now(timezone.utc)
-            updates["updated_at"] = now
-            if needs_new_version:
-                new_version = proposal.current_version + 1
-                previous = proposal
-                proposal = proposal.model_copy(
-                    update={**updates, "current_version": new_version}
-                )
-                proposal = proposal.model_copy(
-                    update={"status": ProposalStatus.DRAFT, "pricing_status": PricingApprovalStatus.NOT_SUBMITTED}
-                )
-                self.repository.add_proposal_version(
-                    ProposalVersionRecord(
-                        id=str(uuid.uuid4()),
-                        proposal_id=proposal.id,
-                        version=new_version,
-                        snapshot=self._snapshot(proposal),
-                        revision_reason=payload.revision_reason or "Proposal revision",
-                        created_by=actor_user_id,
-                        created_at=now,
-                        previous_version=previous.current_version,
-                    )
-                )
-            else:
-                proposal = proposal.model_copy(update=updates)
-            proposal = self.repository.update_proposal(proposal)
-            self._audit(
-                proposal_id=proposal.id,
-                entity_type="proposal",
-                entity_id=proposal.id,
-                event_type="proposal_edited",
-                actor_user_id=actor_user_id,
-                description="Proposal edited.",
-                metadata={
-                    "version": str(proposal.current_version),
-                    "revision_reason": payload.revision_reason or "",
-                },
+            changes = {key: value for key, value in updates.items()
+                       if getattr(proposal, key) != value}
+            if not changes:
+                return proposal
+            previous = proposal
+            new_version = previous.current_version + 1
+            proposal = proposal.model_copy(update={
+                **changes,
+                "current_version": new_version,
+                "status": ProposalStatus.DRAFT,
+                "pricing_status": PricingApprovalStatus.NOT_SUBMITTED,
+                "updated_at": now,
+            })
+            version = ProposalVersionRecord(
+                id=str(uuid.uuid4()), proposal_id=proposal.id, version=new_version,
+                snapshot=self._snapshot(proposal),
+                revision_reason=payload.revision_reason or "Proposal revision",
+                created_by=actor_user_id, created_at=now,
+                previous_version=previous.current_version,
             )
+            revise = getattr(self.repository, "revise_proposal", None)
+            if callable(revise):
+                proposal = revise(proposal, version)
+            else:
+                # Compatibility path for repository adapters without the
+                # atomic revision contract. Version first so the immutable
+                # history is not silently lost if the record update fails.
+                self.repository.add_proposal_version(version)
+                proposal = self.repository.update_proposal(proposal)
+            if not getattr(self.repository, "proposal_revisions_are_atomic", False):
+                self._audit(
+                    proposal_id=proposal.id, entity_type="proposal", entity_id=proposal.id,
+                    event_type="proposal_edited", actor_user_id=actor_user_id,
+                    description="Proposal edited and a new immutable version was recorded.",
+                    metadata={"version": str(proposal.current_version),
+                              "revision_reason": payload.revision_reason or ""},
+                )
             return proposal
 
     def create_version(
@@ -538,6 +540,9 @@ class ProposalService:
         actor_role: Optional[str] = None,
     ) -> ProposalVersionRecord:
         self._authorize(actor_role)
+        transition = getattr(self.repository, "transition_proposal_atomic", None)
+        if callable(transition) and payload.idempotency_key:
+            return transition(proposal_id, "ready", payload.comments, payload.idempotency_key)
         proposal = self._proposal(proposal_id)
         if proposal.status in {
             ProposalStatus.ACCEPTED,
@@ -599,6 +604,15 @@ class ProposalService:
         actor_role: Optional[str] = None,
     ) -> ProposalRecord:
         self._authorize(actor_role)
+        transition = getattr(self.repository, "transition_proposal_atomic", None)
+        if callable(transition) and payload.idempotency_key:
+            proposal = transition(proposal_id, "submit", payload.comments, payload.idempotency_key)
+            self._audit(
+                proposal_id=proposal.id, entity_type="proposal", entity_id=proposal.id,
+                event_type="proposal_submitted_for_approval", actor_user_id=actor_user_id,
+                description="Proposal submitted for internal approval.", metadata={"comments": payload.comments or ""},
+            )
+            return proposal
         proposal = self._proposal(proposal_id)
         if proposal.status not in {ProposalStatus.DRAFT, ProposalStatus.APPROVED}:
             raise InvalidProposalStateError(
@@ -628,6 +642,15 @@ class ProposalService:
         actor_role: Optional[str] = None,
     ) -> ProposalRecord:
         self._authorize(actor_role)
+        transition = getattr(self.repository, "transition_proposal_atomic", None)
+        if callable(transition) and payload.idempotency_key:
+            proposal = transition(proposal_id, "approve", payload.comments, payload.idempotency_key)
+            self._audit(
+                proposal_id=proposal.id, entity_type="proposal", entity_id=proposal.id,
+                event_type="proposal_approved", actor_user_id=actor_user_id,
+                description="Proposal approved internally.", metadata={"comments": payload.comments or ""},
+            )
+            return proposal
         proposal = self._proposal(proposal_id)
         if proposal.status != ProposalStatus.PENDING_APPROVAL:
             raise InvalidProposalStateError(
@@ -667,6 +690,15 @@ class ProposalService:
         actor_role: Optional[str] = None,
     ) -> ProposalRecord:
         self._authorize(actor_role)
+        transition = getattr(self.repository, "transition_proposal_atomic", None)
+        if callable(transition) and payload.idempotency_key:
+            proposal = transition(proposal_id, "reject", payload.reason, payload.idempotency_key)
+            self._audit(
+                proposal_id=proposal.id, entity_type="proposal", entity_id=proposal.id,
+                event_type="proposal_rejected", actor_user_id=actor_user_id,
+                description="Proposal rejected.", metadata={"reason": payload.reason},
+            )
+            return proposal
         proposal = self._proposal(proposal_id)
         if proposal.status in {
             ProposalStatus.ACCEPTED,
@@ -703,6 +735,9 @@ class ProposalService:
         self._authorize(actor_role)
         if self.context is not None and self.context.role != "admin":
             raise ProposalAuthorizationError("Only an organization Admin can mark a proposal ready for sharing.")
+        transition = getattr(self.repository, "transition_proposal_atomic", None)
+        if callable(transition) and payload.idempotency_key:
+            return transition(proposal_id, "ready", payload.comments, payload.idempotency_key)
         proposal = self._proposal(proposal_id)
         if proposal.status != ProposalStatus.APPROVED:
             raise InvalidProposalStateError(
@@ -964,10 +999,23 @@ class ProposalService:
                 "updated_at": now,
             }
         )
-        proposal = self.repository.update_proposal(proposal)
-        self.repository.replace_pricing_lines(
-            proposal_id, proposal.current_version, records
-        )
+        save_pricing_atomically = getattr(self.repository, "save_pricing_draft_atomic", None)
+        if callable(save_pricing_atomically):
+            save_pricing_atomically(
+                proposal_id,
+                proposal.current_version,
+                currency,
+                pricing_type.value,
+                records,
+            )
+        else:
+            # Compatibility for narrow legacy test adapters. Production
+            # repositories provide save_pricing_draft_atomic and persist the
+            # proposal metadata and its lines in one transaction.
+            proposal = self.repository.update_proposal(proposal)
+            self.repository.replace_pricing_lines(
+                proposal_id, proposal.current_version, records
+            )
         self._audit(
             proposal_id=proposal_id,
             entity_type="pricing",
@@ -1264,23 +1312,24 @@ class ProposalService:
             if replay is not None:
                 return replay
         counteroffer = self.repository.create_counteroffer(counteroffer)
-        negotiation = negotiation.model_copy(
-            update={
-                "status": NegotiationStatus.COUNTEROFFER_SUBMITTED,
+        if not getattr(self.repository, "counteroffer_creation_is_atomic", False):
+            target_status = (NegotiationStatus.UNDER_INTERNAL_REVIEW
+                             if payload.submitted_by_party.casefold() == "company"
+                             else NegotiationStatus.COUNTEROFFER_SUBMITTED)
+            negotiation = negotiation.model_copy(update={
+                "status": target_status,
                 "counteroffer_details": payload.reason or negotiation.counteroffer_details,
                 "updated_at": now,
-            }
-        )
-        self.repository.update_negotiation(negotiation)
-        self._audit(
-            proposal_id=negotiation.proposal_id,
-            entity_type="counteroffer",
-            entity_id=counteroffer.id,
-            event_type="counteroffer_created",
-            actor_user_id=actor_user_id,
-            description="Counteroffer submitted.",
-            metadata={"negotiation_id": negotiation_id},
-        )
+            })
+            self.repository.update_negotiation(negotiation)
+            self._audit(
+                proposal_id=negotiation.proposal_id, entity_type="counteroffer",
+                entity_id=counteroffer.id, event_type="counteroffer_created",
+                actor_user_id=actor_user_id,
+                description=("Internal counteroffer draft created." if payload.submitted_by_party.casefold() == "company"
+                             else "Counteroffer submitted."),
+                metadata={"negotiation_id": negotiation_id},
+            )
         return counteroffer
 
     def list_counteroffers(self, negotiation_id: str) -> List[CounterofferRecord]:
@@ -1325,6 +1374,7 @@ class ProposalService:
             update={
                 "status": CounterofferStatus.ACCEPTED,
                 "review_comments": payload.comments,
+                "idempotency_key": payload.idempotency_key,
                 "decision_maker": actor_user_id,
                 "decision_at": now,
                 "updated_at": now,
@@ -1379,6 +1429,7 @@ class ProposalService:
             update={
                 "status": CounterofferStatus.REJECTED,
                 "review_comments": payload.comments,
+                "idempotency_key": payload.idempotency_key,
                 "decision_maker": actor_user_id,
                 "decision_at": now,
                 "updated_at": now,
