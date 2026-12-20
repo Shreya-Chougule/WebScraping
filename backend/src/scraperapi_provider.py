@@ -14,6 +14,7 @@ Security & compliance:
 import os
 import logging
 import re
+import time
 from typing import Optional, Dict, Any
 from urllib.parse import urlparse
 
@@ -22,8 +23,8 @@ import requests
 logger = logging.getLogger("scrapescout.scraperapi")
 
 SCRAPER_API_URL = "https://api.scraperapi.com/"
-# ScraperAPI support recommends a 60-second timeout for standard requests.
-DEFAULT_TIMEOUT = 60
+# Allow the provider retry window plus network margin.
+DEFAULT_TIMEOUT = 80
 
 
 class ScraperAPIError(Exception):
@@ -148,6 +149,7 @@ class ScraperAPIClient:
                 if k not in params:
                     params[k] = v
 
+        request_started = time.monotonic()
         try:
             response = requests.get(
                 self.base_url,
@@ -169,6 +171,11 @@ class ScraperAPIClient:
 
         # Handle HTTP status codes from ScraperAPI
         status_code = response.status_code
+        if status_code >= 300:
+            logger.warning(
+                "ScraperAPI provider failure status=%d elapsed_seconds=%.2f",
+                status_code, time.monotonic() - request_started,
+            )
 
         # ScraperAPI specific error codes:
         # 401/403: Invalid API key or unauthorized
