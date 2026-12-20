@@ -15,7 +15,7 @@ function adminApi() {
     post: jest.fn(async () => ({ id: 'invite-1', invitation_token: 'a'.repeat(43) })),
     patch: jest.fn(async () => ({ membership_id: 'mem-1', role: 'team_manager', status: 'active' })),
     put: jest.fn(async () => ({ user_id: 'user-1', availability: 'available', capacity: 5, current_workload: 2 })),
-    delete: jest.fn(async () => ({ status: 'revoked' })),
+    del: jest.fn(async () => ({ status: 'revoked' })),
   };
 }
 
@@ -59,7 +59,7 @@ function persistentTeamApi({ teamManagerInvitationsEnabled = false, multiAdminEn
     }),
     put: jest.fn(async (_path, body) => ({ status: body.status })),
     patch: jest.fn(async () => ({})),
-    delete: jest.fn(async () => ({})),
+    del: jest.fn(async () => ({})),
   };
 }
 
