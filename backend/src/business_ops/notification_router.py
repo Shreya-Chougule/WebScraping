@@ -5,6 +5,7 @@ from __future__ import annotations
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from pydantic import BaseModel, StrictBool
 
 from .context import TrustedBusinessContext
 from .persistent_notifications import (
@@ -16,6 +17,10 @@ from .supabase_factory import create_persistent_supabase_client
 
 
 router = APIRouter(prefix="/notifications", tags=["notifications"])
+
+
+class EmailPreferenceUpdate(BaseModel):
+    enabled: StrictBool
 
 
 def get_notification_repository(
@@ -45,6 +50,8 @@ def _notification_response(row: dict) -> dict:
         "user_id": row.get("recipient_user_id"),
         "read_at": row.get("read_at"),
         "is_read": bool(row.get("read_at")),
+        "email_delivery_status": row.get("email_delivery_status", "not_requested"),
+        "email_delivery_attempts": row.get("email_delivery_attempts", 0),
     }
 
 
@@ -106,3 +113,24 @@ def mark_all_notifications_read(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Notification read state could not be saved.",
         ) from exc
+
+
+@router.get("/email-preference")
+def get_email_notification_preference(
+    repository: ContextBoundSupabaseNotifications = Depends(get_notification_repository),
+):
+    try:
+        return {"enabled": repository.email_notifications_enabled()}
+    except NotificationPersistenceUnavailable as exc:
+        raise HTTPException(status_code=503, detail="Email notification preferences are unavailable until the reviewed database migration is activated.") from exc
+
+
+@router.put("/email-preference")
+def set_email_notification_preference(
+    payload: EmailPreferenceUpdate,
+    repository: ContextBoundSupabaseNotifications = Depends(get_notification_repository),
+):
+    try:
+        return {"enabled": repository.set_email_notifications_enabled(payload.enabled)}
+    except (NotificationPersistenceUnavailable, ValueError) as exc:
+        raise HTTPException(status_code=503, detail="Email notification preference could not be saved.") from exc

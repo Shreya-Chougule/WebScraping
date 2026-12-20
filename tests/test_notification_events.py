@@ -299,6 +299,36 @@ def test_synthetic_tenant_notification_store_scopes_recipients_reads_and_dedupes
     # (In-memory fallback store still holds it)
 
 
+def test_qualification_review_and_workflow_summary_notifications_are_recipient_scoped():
+    org = "org-notification-workflows"
+    rows = [
+        {"organization_id": org, "user_id": "admin-a", "status": "active", "role": "admin", "capabilities": []},
+        {"organization_id": org, "user_id": "admin-b", "status": "active", "role": "admin", "capabilities": []},
+        {"organization_id": org, "user_id": "employee-a", "status": "active", "role": "employee", "capabilities": []},
+        {"organization_id": "org-other", "user_id": "other-admin", "status": "active", "role": "admin", "capabilities": []},
+    ]
+    store = InMemoryTenantNotificationStore(rows)
+    resolver = NotificationRecipientResolver(store)
+    context = TrustedBusinessContext(
+        user_id="employee-a", organization_id=org, membership_id="membership-employee",
+        role="employee", team_ids=frozenset(),
+    )
+    notified = dispatch_resolved_notification(
+        resolver=resolver, dispatcher=store, context=context,
+        event_kind="qualification_review", requested_user_ids=(),
+        title="Qualification review needed", message="Synthetic opportunity needs review.",
+        notif_type="warning", idempotency_key="qualification-review:synthetic-1",
+    )
+    assert notified == ("admin-a", "admin-b") or set(notified) == {"admin-a", "admin-b"}
+    workflow = dispatch_resolved_notification(
+        resolver=resolver, dispatcher=store, context=context,
+        event_kind="workflow_summary", requested_user_ids=("employee-a", "other-admin"),
+        title="Workflow completed", message="One synthetic step completed.",
+        notif_type="success", idempotency_key="workflow-summary:synthetic-1",
+    )
+    assert workflow == ("employee-a",)
+
+
 def test_escalation_target_resolution_requires_active_same_org_capability_and_team_scope():
     org = "org-escalation-targets"
     rows = [

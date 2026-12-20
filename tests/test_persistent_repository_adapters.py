@@ -112,6 +112,28 @@ def test_notification_listing_joins_only_current_users_receipts_and_events():
     assert ("business_notification_recipients", (("organization_id", "org-a"), ("user_id", "actor-a"), ("read_at", None))) in client.queries
 
 
+def test_internal_email_delivery_status_fields_are_selected_when_only_notification_gate_is_enabled(monkeypatch):
+    monkeypatch.setenv("MULTI_ADMIN_MANAGEMENT_ENABLED", "false")
+    monkeypatch.setenv("INTERNAL_NOTIFICATION_EMAIL_ENABLED", "true")
+    client = _Client(rows={
+        "business_notification_recipients": [{
+            "organization_id": "org-a", "event_id": "event-a", "user_id": "actor-a",
+            "read_at": None, "created_at": "2026-12-20T01:00:00Z",
+            "email_delivery_status": "accepted", "email_delivery_attempts": 1,
+        }],
+        "business_notification_events": [{
+            "organization_id": "org-a", "id": "event-a", "category": "assignment",
+            "payload": {"title": "Synthetic assignment"}, "created_at": "2026-12-20T01:00:00Z",
+        }],
+    })
+    repository = ContextBoundSupabaseNotifications(client, _context("viewer"))
+
+    rows = repository.list_for_current_user(limit=20)
+
+    assert rows[0]["email_delivery_status"] == "accepted"
+    assert rows[0]["email_delivery_attempts"] == 1
+
+
 def test_notification_event_response_metadata_cannot_be_overridden_by_payload():
     from src.business_ops.notification_router import _notification_response
 

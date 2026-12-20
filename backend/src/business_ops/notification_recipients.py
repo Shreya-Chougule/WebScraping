@@ -66,6 +66,14 @@ class NotificationRecipientResolver:
                 str(row.get("user_id", "")) for row in rows
                 if "pricing_approval_review" in (row.get("capabilities") or ())
             )
+        elif event_kind == "qualification_review":
+            rows = self._directory.list_recipients(ctx.organization_id)
+            requested_user_ids = tuple(
+                str(row.get("user_id", "")) for row in rows
+                if row.get("organization_id") == ctx.organization_id
+                and row.get("status") == "active"
+                and str(row.get("role", "")).strip().lower() == "admin"
+            )
         elif event_kind == "assignment_queue":
             rows = self._directory.list_recipients(ctx.organization_id)
             requested_user_ids = tuple(
@@ -81,7 +89,7 @@ class NotificationRecipientResolver:
             )
         elif event_kind not in {
             "assignment", "reassignment", "follow_up", "escalation",
-            "deal_update", "chat_escalation",
+            "deal_update", "chat_escalation", "qualification_review", "workflow_summary",
         }:
             raise ValueError("Unsupported notification event kind.")
 

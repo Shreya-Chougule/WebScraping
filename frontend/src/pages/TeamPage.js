@@ -409,6 +409,8 @@ function PersistentTeamWorkspace({ api, currentUser, formatTimestamp }) {
   const [teamAssignments, setTeamAssignments] = useState([]);
   const [teamWritesEnabled, setTeamWritesEnabled] = useState(false);
   const [teamManagerInvitationsEnabled, setTeamManagerInvitationsEnabled] = useState(false);
+  const [multiAdminEnabled, setMultiAdminEnabled] = useState(false);
+  const [invitationEmailAvailable, setInvitationEmailAvailable] = useState(false);
   const [teamSelections, setTeamSelections] = useState({});
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState('');
@@ -437,6 +439,8 @@ function PersistentTeamWorkspace({ api, currentUser, formatTimestamp }) {
       let nextTeamAssignments = [];
       let nextTeamWritesEnabled = false;
       let nextTeamManagerInvitationsEnabled = false;
+      let nextMultiAdminEnabled = false;
+      let nextInvitationEmailAvailable = false;
       if (admin) {
         const [membershipRows, invitationRows, workforceRows, teamDirectory] = await Promise.all([
           api.get('/teams/memberships'),
@@ -455,6 +459,8 @@ function PersistentTeamWorkspace({ api, currentUser, formatTimestamp }) {
         nextTeamAssignments = teamDirectory.memberships;
         nextTeamWritesEnabled = teamDirectory.writes_enabled === true;
         nextTeamManagerInvitationsEnabled = teamDirectory.team_manager_invitations_enabled === true;
+        nextMultiAdminEnabled = teamDirectory.multi_admin_enabled === true;
+        nextInvitationEmailAvailable = teamDirectory.invitation_email_available === true;
       } else if (teamManager) {
         const workforceRows = await api.get('/teams/workforce');
         if (!Array.isArray(workforceRows)) throw new Error('Managed-team workforce response was invalid.');
@@ -468,6 +474,8 @@ function PersistentTeamWorkspace({ api, currentUser, formatTimestamp }) {
       setTeamAssignments(nextTeamAssignments);
       setTeamWritesEnabled(nextTeamWritesEnabled);
       setTeamManagerInvitationsEnabled(nextTeamManagerInvitationsEnabled);
+      setMultiAdminEnabled(nextMultiAdminEnabled);
+      setInvitationEmailAvailable(nextInvitationEmailAvailable);
     } catch (requestError) {
       setError(requestError?.message || 'Organization membership is unavailable.');
     } finally { setLoading(false); }
@@ -488,10 +496,27 @@ function PersistentTeamWorkspace({ api, currentUser, formatTimestamp }) {
       setInviteLink(`${window.location.origin}/#invite=${encodeURIComponent(result.invitation_token)}`);
       setInviteEmail('');
       setInviteTeamId('');
-      setNotice('Invitation created. Copy the link now; it is shown only once and no email was sent.');
+      setNotice(result.delivery === 'accepted'
+        ? 'The invitation email was accepted by the provider. Inbox delivery is not yet confirmed. The one-time link is also available as a fallback.'
+        : 'The invitation was created, but email delivery was not confirmed. Copy the one-time link and share it privately.');
       await refresh();
     } catch (requestError) {
       setError(requestError?.message || 'The invitation could not be created.');
+    } finally { setBusyId(''); }
+  };
+
+  const retryInvitationEmail = async (invitation) => {
+    setBusyId(invitation.id); setError(''); setNotice(''); setInviteLink('');
+    try {
+      const result = await api.post(`/teams/invitations/${encodeURIComponent(invitation.id)}/retry-email`);
+      if (!result?.invitation_token || !result?.id) throw new Error('The server did not confirm the invitation retry.');
+      setInviteLink(`${window.location.origin}/#invite=${encodeURIComponent(result.invitation_token)}`);
+      setNotice(result.delivery === 'accepted'
+        ? 'The replacement invitation email was accepted by the provider. Inbox delivery is not yet confirmed.'
+        : 'Email delivery was not confirmed. Copy the replacement one-time link; the previous link has been invalidated.');
+      await refresh();
+    } catch (requestError) {
+      setError(requestError?.message || 'Invitation email could not be retried.');
     } finally { setBusyId(''); }
   };
 
@@ -603,11 +628,11 @@ function PersistentTeamWorkspace({ api, currentUser, formatTimestamp }) {
       </section>
       <section className="panel" aria-label="Invite a team member">
         <h3 className="panel-title">Invite a member</h3>
-        <p className="muted-text">Creates a seven-day invitation. Share the link privately. The invited person must use a confirmed Supabase account with the matching email. ScrapeScout does not send email. Team Manager invitations are bound to one active team during acceptance.</p>
+        <p className="muted-text">Creates a seven-day invitation. The invited person must use a confirmed Supabase account with the matching email. If approved email delivery is unavailable, copy the one-time link and share it privately. Team Manager invitations are bound to one active team during acceptance.{!invitationEmailAvailable && ' Email delivery is currently unavailable or disabled.'}</p>
         <form className="team-create-form" onSubmit={createInvitation}>
           <div className="team-form-grid">
             <div className="form-group"><label htmlFor="team-invite-email">Email address</label><input id="team-invite-email" type="email" autoComplete="email" required maxLength={254} value={inviteEmail} onChange={(event) => setInviteEmail(event.target.value)} /></div>
-            <div className="form-group"><label htmlFor="team-invite-role">Organization role</label><select id="team-invite-role" value={inviteRole} onChange={(event) => { const nextRole = event.target.value; setInviteRole(nextRole); if (nextRole === 'team_manager' && !inviteTeamId) setInviteTeamId(teams.find((team) => team.status === 'active')?.id || ''); }}><option value="employee">Employee</option>{teamManagerInvitationsEnabled && <option value="team_manager">Team Manager</option>}<option value="viewer">Viewer</option></select></div>
+            <div className="form-group"><label htmlFor="team-invite-role">Organization role</label><select id="team-invite-role" value={inviteRole} onChange={(event) => { const nextRole = event.target.value; setInviteRole(nextRole); if (nextRole === 'team_manager' && !inviteTeamId) setInviteTeamId(teams.find((team) => team.status === 'active')?.id || ''); }}><option value="employee">Employee</option>{teamManagerInvitationsEnabled && <option value="team_manager">Team Manager</option>}{multiAdminEnabled && <option value="admin">Admin</option>}<option value="viewer">Viewer</option></select></div>
           </div>
           {inviteRole === 'team_manager' && <div className="form-group"><label htmlFor="team-invite-team">Managed team</label><select id="team-invite-team" required value={inviteTeamId} onChange={(event) => setInviteTeamId(event.target.value)}><option value="">Choose an active team</option>{teams.filter((team) => team.status === 'active').map((team) => <option key={team.id} value={team.id}>{team.name}</option>)}</select></div>}
           <button type="submit" className="primary-btn" disabled={Boolean(busyId)}>{busyId === 'new-invitation' ? 'Creating invitation...' : 'Create invitation'}</button>
@@ -616,11 +641,12 @@ function PersistentTeamWorkspace({ api, currentUser, formatTimestamp }) {
       </section>
       <section className="panel" aria-label="Organization member directory">
         <h3 className="panel-title">Organization members</h3>
-        {loading ? <LoadingState message="Loading organization members..." /> : members.length === 0 ? <EmptyState message="No membership records were returned." /> : <div className="table-scroll"><table className="data-table"><thead><tr><th>Name</th><th>Email</th><th>Role</th><th>Status</th><th>Membership actions</th></tr></thead><tbody>{members.map((member) => <tr key={member.membership_id}><td>{member.full_name || 'Not specified'}</td><td>{member.email || 'Auth profile unavailable'}</td><td>{member.role.replace('_', ' ')}</td><td>{member.status}</td><td>{member.role === 'admin' ? <span className="muted-text">Admin changes require owner bootstrap.</span> : <MembershipControls member={member} busy={busyId === member.membership_id} onSave={updateMembership} />}</td></tr>)}</tbody></table></div>}
+        {!multiAdminEnabled && <p className="muted-text">Admin promotion, demotion and suspension controls become available after the reviewed multi-Admin migration is activated.</p>}
+        {loading ? <LoadingState message="Loading organization members..." /> : members.length === 0 ? <EmptyState message="No membership records were returned." /> : <div className="table-scroll"><table className="data-table"><thead><tr><th>Name</th><th>Email</th><th>Role</th><th>Status</th><th>Membership actions</th></tr></thead><tbody>{members.map((member) => <tr key={member.membership_id}><td>{member.full_name || 'Not specified'}</td><td>{member.email || 'Auth profile unavailable'}</td><td>{member.role.replace('_', ' ')}</td><td>{member.status}</td><td>{member.role === 'admin' && !multiAdminEnabled ? <span className="muted-text">Admin changes are protected until the reviewed migration is activated.</span> : <MembershipControls member={member} busy={busyId === member.membership_id} allowAdmin={multiAdminEnabled} onSave={updateMembership} />}</td></tr>)}</tbody></table></div>}
       </section>
       <section className="panel" aria-label="Organization invitations">
         <h3 className="panel-title">Invitations</h3>
-        {invitations.length === 0 ? <p className="muted-text">No invitations are available.</p> : <div className="table-scroll"><table className="data-table"><thead><tr><th>Email</th><th>Role</th><th>Status</th><th>Expires</th><th>Action</th></tr></thead><tbody>{invitations.map((invitation) => <tr key={invitation.id}><td>{invitation.email}</td><td>{invitation.role.replace('_', ' ')}</td><td>{invitation.status}</td><td>{formatTimestamp?.(invitation.expires_at)}</td><td>{invitation.status === 'pending' && <button type="button" className="secondary-btn" disabled={Boolean(busyId)} onClick={() => revokeInvitation(invitation)}>{busyId === invitation.id ? 'Revoking...' : 'Revoke'}</button>}</td></tr>)}</tbody></table></div>}
+        {invitations.length === 0 ? <p className="muted-text">No invitations are available.</p> : <div className="table-scroll"><table className="data-table"><thead><tr><th>Email</th><th>Role</th><th>Status</th><th>Email delivery</th><th>Expires</th><th>Action</th></tr></thead><tbody>{invitations.map((invitation) => <tr key={invitation.id}><td>{invitation.email}</td><td>{invitation.role.replace('_', ' ')}</td><td>{invitation.status}</td><td>{invitation.email_delivery_status || 'manual copy'}{invitation.email_delivery_attempts > 0 && <div className="muted-text">Attempts: {invitation.email_delivery_attempts}</div>}</td><td>{formatTimestamp?.(invitation.expires_at)}</td><td>{invitation.status === 'pending' && <div className="team-row-actions">{invitation.email_delivery_status === 'failed' && invitationEmailAvailable && <button type="button" className="secondary-btn" disabled={Boolean(busyId)} onClick={() => retryInvitationEmail(invitation)}>{busyId === invitation.id ? 'Retrying...' : 'Retry email'}</button>}<button type="button" className="secondary-btn" disabled={Boolean(busyId)} onClick={() => revokeInvitation(invitation)}>{busyId === invitation.id ? 'Revoking...' : 'Revoke'}</button></div>}</td></tr>)}</tbody></table></div>}
       </section>
     </>}
     {canManageWorkforce && <section className="panel" aria-label="Employee availability and workload">
@@ -633,14 +659,14 @@ function PersistentTeamWorkspace({ api, currentUser, formatTimestamp }) {
   </div>;
 }
 
-function MembershipControls({ member, busy, onSave }) {
+function MembershipControls({ member, busy, allowAdmin = false, onSave }) {
   const [role, setRole] = useState(member.role);
   const [status, setStatus] = useState(member.status);
   useEffect(() => { setRole(member.role); setStatus(member.status); }, [member.role, member.status]);
   const changed = role !== member.role || status !== member.status;
   return <div className="team-row-actions">
     <label className="sr-only" htmlFor={`member-role-${member.membership_id}`}>Role for {member.email || member.user_id}</label>
-    <select id={`member-role-${member.membership_id}`} value={role} onChange={(event) => setRole(event.target.value)}><option value="employee">Employee</option>{member.role === 'team_manager' && <option value="team_manager">Team Manager</option>}<option value="viewer">Viewer</option></select>
+    <select id={`member-role-${member.membership_id}`} value={role} onChange={(event) => setRole(event.target.value)}><option value="employee">Employee</option>{member.role === 'team_manager' && <option value="team_manager">Team Manager</option>}{allowAdmin && <option value="admin">Admin</option>}<option value="viewer">Viewer</option></select>
     <label className="sr-only" htmlFor={`member-status-${member.membership_id}`}>Status for {member.email || member.user_id}</label>
     <select id={`member-status-${member.membership_id}`} value={status} onChange={(event) => setStatus(event.target.value)}><option value="active">Active</option><option value="inactive">Inactive</option><option value="suspended">Suspended</option></select>
     <button type="button" className="secondary-btn" disabled={busy || !changed} onClick={() => onSave(member, role, status)}>{busy ? 'Saving...' : 'Save'}</button>

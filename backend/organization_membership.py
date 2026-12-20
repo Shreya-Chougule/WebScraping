@@ -27,6 +27,10 @@ ROLE_ALIASES = {
 }
 
 
+class LastActiveAdministratorError(RuntimeError):
+    """The requested membership change would remove the final active Admin."""
+
+
 class SupabaseOrganizationMembershipRepository:
     """Injected, query-scoped persistence adapter for verified memberships.
 
@@ -120,6 +124,8 @@ class SupabaseOrganizationMembershipRepository:
         columns = "id,email,role,status,expires_at,created_at"
         if os.getenv("TEAM_MANAGER_INVITATION_WORKFLOW_ENABLED", "false").strip().lower() == "true":
             columns += ",team_id"
+        if os.getenv("MULTI_ADMIN_MANAGEMENT_ENABLED", "false").strip().lower() == "true":
+            columns += ",email_delivery_status,email_provider_reference,email_delivery_attempts,email_delivery_updated_at"
         return self._query(
             "organization_invitations",
             columns,
@@ -193,6 +199,55 @@ class SupabaseOrganizationMembershipRepository:
             },
         )
         return self._rpc_uuid(response)
+
+    def organization_name(self, organization_id: str) -> str | None:
+        response = self._client.table("organizations").select("id,name").eq("id", organization_id).limit(1).execute()
+        rows = getattr(response, "data", None)
+        if getattr(response, "error", None) is not None or not isinstance(rows, list):
+            raise RuntimeError("Organization display name is unavailable.")
+        if not rows:
+            return None
+        if len(rows) != 1 or rows[0].get("id") != organization_id or not isinstance(rows[0].get("name"), str):
+            raise RuntimeError("Organization display name could not be verified.")
+        return rows[0]["name"]
+
+    def rotate_invitation_token(self, *, context: TrustedBusinessContext, invitation_id: str,
+                                token_digest: str, correlation_id: str | None = None) -> str:
+        context = self._admin_context(context)
+        return self._rpc_uuid(self._rpc("rotate_organization_invitation_token", {
+            "p_organization_id": context.organization_id, "p_actor_user_id": context.user_id,
+            "p_invitation_id": invitation_id, "p_token_digest": token_digest,
+            "p_correlation_id": correlation_id,
+        }))
+
+    def record_invitation_delivery(self, *, context: TrustedBusinessContext, invitation_id: str,
+                                   delivery_status: str, provider_reference: str | None = None,
+                                   correlation_id: str | None = None) -> str:
+        context = self._admin_context(context)
+        return self._rpc_uuid(self._rpc("record_organization_invitation_email_delivery", {
+            "p_organization_id": context.organization_id, "p_actor_user_id": context.user_id,
+            "p_invitation_id": invitation_id, "p_delivery_status": delivery_status,
+            "p_provider_reference": provider_reference, "p_correlation_id": correlation_id,
+        }))
+
+    def email_notifications_enabled(self, *, context: TrustedBusinessContext) -> bool:
+        response = self._rpc("get_own_organization_email_preference", {
+            "p_organization_id": context.organization_id, "p_user_id": context.user_id,
+        })
+        if not isinstance(response, bool):
+            raise RuntimeError("Email notification preference response is invalid.")
+        return response
+
+    def set_email_notifications_enabled(self, *, context: TrustedBusinessContext, enabled: bool) -> bool:
+        if not isinstance(context, TrustedBusinessContext) or not isinstance(enabled, bool):
+            raise ValueError("A verified membership and boolean preference are required.")
+        response = self._rpc("set_own_organization_email_preference", {
+            "p_organization_id": context.organization_id, "p_user_id": context.user_id,
+            "p_enabled": enabled,
+        })
+        if response is not enabled:
+            raise RuntimeError("Email notification preference was not confirmed.")
+        return response
 
     def accept_invitation(
         self,
@@ -338,7 +393,14 @@ class SupabaseOrganizationMembershipRepository:
         if not callable(rpc):
             raise RuntimeError("The membership database RPC capability is unavailable.")
         response = rpc(name, params).execute()
-        if response is None or getattr(response, "error", None) is not None:
+        error = getattr(response, "error", None) if response is not None else None
+        if error is not None:
+            message = str(getattr(error, "message", "") or (error.get("message", "") if isinstance(error, dict) else ""))
+            code = str(getattr(error, "code", "") or (error.get("code", "") if isinstance(error, dict) else ""))
+            if code == "23514" and "organization_must_retain_active_admin" in message:
+                raise LastActiveAdministratorError("At least one active organization administrator must remain.")
+            raise RuntimeError("The membership database operation failed.")
+        if response is None:
             raise RuntimeError("The membership database operation failed.")
         return getattr(response, "data", None)
 

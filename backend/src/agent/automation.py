@@ -128,6 +128,42 @@ class AutomationRepository(AgentExecutionRepository):
             "p_event_type": "workflow.completed", "p_record_reference": workflow_id,
             "p_idempotency_key": f"workflow-completed:{workflow_id}",
         })
+        # The completion event is already durable. A recipient-scoped in-app
+        # summary is supplementary and must not affect workflow success.
+        try:
+            workflow_rows = _result_data(self._client.table("agent_workflows").select(
+                "id,organization_id,requester_user_id,status"
+            ).eq("organization_id", context.organization_id).eq("id", workflow_id).limit(1).execute())
+            if (not isinstance(workflow_rows, list) or len(workflow_rows) != 1
+                    or workflow_rows[0].get("organization_id") != context.organization_id
+                    or workflow_rows[0].get("requester_user_id") != context.user_id
+                    or workflow_rows[0].get("status") != "completed"):
+                return
+            steps = _result_data(self._client.table("agent_workflow_steps").select(
+                "organization_id,workflow_id,status"
+            ).eq("organization_id", context.organization_id).eq("workflow_id", workflow_id).execute())
+            if not isinstance(steps, list) or any(
+                row.get("organization_id") != context.organization_id or row.get("workflow_id") != workflow_id
+                for row in steps
+            ):
+                return
+            completed = sum(row.get("status") == "completed" for row in steps)
+            skipped = sum(row.get("status") == "skipped" for row in steps)
+            failed = sum(row.get("status") == "failed" for row in steps)
+            from ..business_ops.persistent_notifications import ContextBoundSupabaseNotifications
+            notifications = ContextBoundSupabaseNotifications(self._client, context)
+            notifications.create_notification(
+                organization_id=context.organization_id,
+                recipient_user_id=context.user_id,
+                title="Workflow completed",
+                message=(f"Workflow execution finished: {completed} step(s) completed, "
+                         f"{skipped} skipped, and {failed} failed."),
+                notif_type="success" if failed == 0 else "warning",
+                idempotency_key=f"workflow-completion-summary:{workflow_id}",
+                event_kind="workflow_summary",
+            )
+        except Exception as exc:
+            logger.warning("Workflow completion notification was suppressed (%s).", type(exc).__name__)
 
     def reserve_provider_requests(self, organization_id: str, run_id: str,
                                   lease_token: str, discovery_pages: int,

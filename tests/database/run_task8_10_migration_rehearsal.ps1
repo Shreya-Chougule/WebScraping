@@ -90,23 +90,33 @@ try {
         '20261219_31_agent_one_time_authorization_and_provider_safety.sql',
         '20261220_32_workforce_skill_profiles.sql',
         '20261220_33_team_manager_assignment_scope.sql',
-        '20261220_34_team_manager_invitation_scope.sql'
+        '20261220_34_team_manager_invitation_scope.sql',
+        '20261220_35_agent_admin_read_policies.sql',
+        '20261220_36_assistant_conversation_management.sql',
+        '20261220_37_multi_admin_email_delivery.sql'
     )
     foreach ($name in $agentChain) { Invoke-PsqlFile (Join-Path $root "migrations\$name") }
     Invoke-PsqlFile (Join-Path $root 'tests\database\team_manager_invitation_workflow.sql')
     Invoke-PsqlFile (Join-Path $root 'tests\database\workforce_assignment_scope.sql')
+    Invoke-PsqlFile (Join-Path $root 'tests\database\multi_admin_email_delivery.sql')
+    Invoke-PsqlFile (Join-Path $root 'tests\database\multi_admin_email_delivery_postconditions.sql')
 
     foreach ($name in @(
         '20261220_32_workforce_skill_profiles.sql',
         '20261220_33_team_manager_assignment_scope.sql',
-        '20261220_34_team_manager_invitation_scope.sql'
+        '20261220_34_team_manager_invitation_scope.sql',
+        '20261220_35_agent_admin_read_policies.sql',
+        '20261220_36_assistant_conversation_management.sql',
+        '20261220_37_multi_admin_email_delivery.sql'
     )) {
         $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $root "migrations\$name")).Hash
         Write-Host "SHA256_$($name)=$hash"
     }
-    Write-Host 'MIGRATION_CHAIN_01_03_THROUGH_34=PASS'
+    Write-Host 'MIGRATION_CHAIN_01_03_THROUGH_37=PASS'
     Write-Host 'TEAM_MANAGER_INVITATION_ATOMIC_ACCEPTANCE_AUDIT_ROLLBACK=PASS'
     Write-Host 'WORKFORCE_PROFILE_AUDIT_AND_TEAM_ASSIGNMENT_SCOPE_IDEMPOTENCY=PASS'
+    Write-Host 'MULTI_ADMIN_ROLE_INVITE_LAST_ADMIN_CONCURRENCY_AND_EMAIL_PREFERENCE=PASS'
+    Write-Host 'MULTI_ADMIN_EMAIL_NOTIFICATION_POSTCONDITIONS=PASS'
     Write-Host 'UNAPPROVED_GLOBAL_PRIVILEGE_MIGRATION=EXCLUDED'
 } finally {
     if ($serverStarted) {

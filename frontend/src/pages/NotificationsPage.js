@@ -43,6 +43,9 @@ export default function NotificationsPage({
   const [targetUserId, setTargetUserId] = useState('');
   const [linkUrl, setLinkUrl] = useState('');
   const [sending, setSending] = useState(false);
+  const [emailPreference, setEmailPreference] = useState(null);
+  const [emailPreferenceBusy, setEmailPreferenceBusy] = useState(false);
+  const [emailPreferenceError, setEmailPreferenceError] = useState('');
 
   const filteredItems = items.filter((notif) => {
     const query = searchQuery.trim().toLowerCase();
@@ -81,6 +84,30 @@ export default function NotificationsPage({
     loadNotifications();
   }, [loadNotifications]);
   useBusinessDataRefresh(loadNotifications, ['notifications', 'communications', 'followups', 'deals', 'proposals', 'assignments', 'dashboard']);
+
+  useEffect(() => {
+    if (demoMode) return;
+    let active = true;
+    api.get('/notifications/email-preference')
+      .then((result) => {
+        if (!result || typeof result.enabled !== 'boolean') throw new Error('Email preference response was invalid.');
+        if (active) { setEmailPreference(result.enabled); setEmailPreferenceError(''); }
+      })
+      .catch(() => { if (active) setEmailPreferenceError('Email preferences are unavailable until the reviewed database migration is activated.'); });
+    return () => { active = false; };
+  }, [api, demoMode]);
+
+  const updateEmailPreference = async (enabled) => {
+    setEmailPreferenceBusy(true);
+    setEmailPreferenceError('');
+    try {
+      const result = await api.put('/notifications/email-preference', { enabled });
+      if (result?.enabled !== enabled) throw new Error('The server did not confirm this preference.');
+      setEmailPreference(enabled);
+    } catch (requestError) {
+      setEmailPreferenceError(requestError?.message || 'Email preference could not be saved.');
+    } finally { setEmailPreferenceBusy(false); }
+  };
 
   useEffect(() => {
     if (!isAdmin || !demoMode) {
@@ -324,6 +351,18 @@ export default function NotificationsPage({
           </div>
         </div>
 
+        {!demoMode && <div className="notification-email-preference">
+          <label htmlFor="internal-email-notifications"><strong>Email notifications</strong></label>
+          <p className="muted-text">Opt in to internal assignment, reminder, follow-up, escalation, proposal and deal updates. Delivery requires organization policy and configured provider approval. Provider acceptance does not confirm inbox delivery.</p>
+          {emailPreferenceError ? <p className="muted-text" role="status">{emailPreferenceError}</p> : emailPreference === null ? <p className="muted-text" role="status">Loading email preferences...</p> : <input
+            id="internal-email-notifications"
+            type="checkbox"
+            checked={emailPreference}
+            disabled={emailPreferenceBusy}
+            onChange={(event) => updateEmailPreference(event.target.checked)}
+          />}
+        </div>}
+
         <StatusBanner
           type="error"
           message={error ? `${error}${items.length ? ' Previously loaded notifications are retained and may be stale.' : ''}` : ''}
@@ -391,6 +430,7 @@ export default function NotificationsPage({
                       <span className={`badge ${notif.is_read ? 'badge-neutral' : 'badge-info'}`}>
                         {notif.is_read ? 'Read' : 'Unread'}
                       </span>
+                      {notif.email_delivery_status && notif.email_delivery_status !== 'not_requested' && <span className="badge badge-neutral">Email: {notif.email_delivery_status.replaceAll('_', ' ')}</span>}
                     </div>
 
                     {!notif.is_read && (

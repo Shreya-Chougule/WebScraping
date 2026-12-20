@@ -494,6 +494,40 @@ The frontend uses the configured `REACT_APP_API_BASE_URL` for the integrated API
 
 The optional Resend adapter uses backend-only `OUTBOUND_EMAIL_PROVIDER`, `RESEND_API_KEY`, and `RESEND_FROM_EMAIL`. `EXTERNAL_EMAIL_DISPATCH_ENABLED` is an independent second gate and remains `false` in the sample and Render Blueprint. A Resend 2xx confirms provider acceptance, not inbox delivery. No application-triggered live email was sent in this implementation pass; do not enable delivery until sender-domain policy, recipient consent, provider credentials, suppression handling and owner approval are verified. Unsolicited messages to scraped contacts are not permitted.
 
+### Multi-Admin and transactional email candidate (2026-12-20)
+
+Migration candidate `20261220_37_multi_admin_email_delivery.sql` extends organization invitation roles to Admin, Employee and Viewer (Team Manager remains on its team-bound migration-34 RPC), adds invitation and recipient email status, stores per-member notification email opt-in, and replaces the membership-change RPC with organization-row serialization. The database rechecks that an active Admin remains after each role/status change; concurrent demotions and suspensions therefore cannot remove the last Admin. Promotion and invitation acceptance remain same-organization and audited. This candidate also permits `qualification_review` and `workflow_summary` notification categories; qualification review recipients must be active same-organization Admins and workflow summaries are restricted to the requestor. Direct preference-table access remains denied by RLS; service-role-only RPCs are the application boundary. Migration 37 has **not** been applied to hosted Supabase.
+
+The shared Resend adapter remains the only email provider path. Retries are bounded to one or two attempts and reuse the same provider idempotency key; provider acceptance is not reported as inbox delivery. Invitation email includes the organization, role, seven-day expiry and the existing single-use app acceptance link. If mail is unavailable, the authenticated Admin receives a manual-copy link. Retrying rotates the stored token digest before sending, invalidating the previous link. Internal event emails require the recipient's own persisted opt-in, the internal notification gate, and the independent global outbound-dispatch gate. In-app notification persistence is not failed when supplementary email fails.
+
+After migration review and separate database-owner authorization, the backend feature flags are:
+
+| Variable | Use | Default / safe state |
+|---|---|---|
+| `MULTI_ADMIN_MANAGEMENT_ENABLED` | Admin invite, promotion and delivery-status schema/UI capability | `false` |
+| `INVITATION_EMAIL_DELIVERY_ENABLED` | Invitation email dispatch | `false` |
+| `INTERNAL_NOTIFICATION_EMAIL_ENABLED` | Opt-in internal event email | `false` |
+| `EXTERNAL_EMAIL_DISPATCH_ENABLED` | Shared global external email dispatch gate | `false` |
+| `OUTBOUND_EMAIL_PROVIDER` | Selects the existing adapter | `resend` only when approved/configured |
+| `RESEND_API_KEY` | Resend credential, backend environment only | Secret; never place in frontend/build variables |
+| `RESEND_FROM_EMAIL` | Sender on an authorized verified domain | Required only after sender-domain verification |
+| `FRONTEND_PUBLIC_URL` | HTTPS base URL for secure invitation links (loopback HTTP is accepted only for local development) | Exact deployed frontend origin |
+| `EMAIL_DELIVERY_TIMEOUT_SECONDS` | Provider timeout, bounded to 2–30 seconds | `12` |
+| `EMAIL_DELIVERY_MAX_ATTEMPTS` | Bounded provider attempts, each using the same idempotency key | `2` (range 1–2) |
+
+`TEAM_MANAGER_INVITATION_WORKFLOW_ENABLED` remains a separate gate for team-bound invitations. Do not enable it as a substitute for migration 34. Before any email feature activation, verify the sender domain in Resend, configure a sender address on that domain, verify suppression/opt-out procedures, set the exact HTTPS `FRONTEND_PUBLIC_URL`, and add the app callback to Supabase Auth's allowed redirect URLs. Invite acceptance still requires a confirmed Supabase Auth account whose email exactly matches the invitation. No service-role key or Resend key belongs in Render Static Site or browser variables.
+
+Application endpoints added in this batch are `POST /teams/invitations/{id}/retry-email`, `GET /notifications/email-preference`, and `PUT /notifications/email-preference`. Existing `POST /teams/invitations`, `GET /teams/invitations`, and `PATCH /teams/memberships/{id}` now expose Admin options only when `MULTI_ADMIN_MANAGEMENT_ENABLED=true`. Invitation status `accepted` means Resend accepted the request; it does not certify recipient inbox delivery. When no mail provider is enabled, the invitation remains usable through the one-time manual link.
+
+The migration was rehearsed only in a disposable local PostgreSQL 17 chain. The repeatable command is:
+
+```powershell
+Set-Location 'C:\Users\Admin\Desktop\WebScraping-security-integration'
+& '.\tests\database\run_task8_10_migration_rehearsal.ps1'
+```
+
+The local rehearsal covers Admin promotion and invitation acceptance, audit history, last-Admin denial and concurrent change serialization, scoped email delivery status, notification categories, preference/RLS boundaries and migration postconditions. `tests/database/multi_admin_email_delivery_postconditions.sql` is also the read-only hosted postcondition script; it must only be run after a separately approved migration execution.
+
 Unattended schedules cannot be activated on the current Render Free setup: Free web services spin down after 15 minutes without inbound traffic, and Background Workers/Cron Jobs are unavailable on Free compute. An always-on worker-capable runtime is required; no paid plan has been selected. See [Render Free services](https://render.com/docs/free), [Background Workers](https://render.com/docs/background-workers), and [Cron Jobs](https://render.com/docs/cronjobs). Consolidated owner actions before activation: (1) review and approve hosted migrations 17-25 and run the documented pre/postcondition checks; (2) select an already-authorized worker-capable runtime or approve any cost; (3) configure deployed CORS, Supabase Auth redirects/invitation callbacks, and backend-only secrets; (4) configure and approve the real organization qualification and automation policies; (5) decide whether to add an employee-skill schema/API, since the current workforce schema has no skill field; and (6) separately authorize communication-account connection or an external test send. Do not deploy or change hosted flags as part of this local implementation.
 
 Focused and final regression evidence for this update is recorded in the completion response. Fixture/mocked tests and the earlier owner-provided live ScraperAPI extraction are distinct; this update did not perform a new live retrieval or establish hosted route availability.
