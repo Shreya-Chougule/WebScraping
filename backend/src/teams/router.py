@@ -16,6 +16,7 @@ Authorization:
 from __future__ import annotations
 
 import hashlib
+import logging
 import re
 import secrets
 from datetime import datetime, timedelta, timezone
@@ -37,6 +38,29 @@ except ImportError:
 
 
 router = APIRouter(prefix="/teams", tags=["teams"])
+
+
+def _log_membership_failure(operation, exc):
+    parts = []
+    current = exc
+    while current is not None and len(parts) < 5:
+        code = str(getattr(current, "code", "") or "")
+        if not re.fullmatch(r"[A-Z0-9]{5,12}", code):
+            code = "none"
+        tb = current.__traceback__
+        while tb is not None and tb.tb_next is not None:
+            tb = tb.tb_next
+        location = (
+            f"{tb.tb_frame.f_code.co_name}:{tb.tb_lineno}"
+            if tb is not None else "unknown"
+        )
+        parts.append(f"{type(current).__name__}:{code}:{location}")
+        current = current.__cause__
+
+    logging.getLogger("uvicorn.error").warning(
+        "MEMBERSHIP_DIAGNOSTIC operation=%s errors=%s",
+        operation, " -> ".join(parts)
+    )
 
 
 class TeamSummary(BaseModel):
@@ -411,6 +435,7 @@ def create_invitation(
         raise
     except Exception as exc:
         # Database/provider error strings may contain sensitive request data.
+        _log_membership_failure("create", exc)
         raise HTTPException(status_code=503, detail="The invitation could not be created.") from exc
     delivery = "manual_copy"
     provider_reference = None
@@ -518,6 +543,7 @@ def revoke_invitation(
     except HTTPException:
         raise
     except Exception as exc:
+        _log_membership_failure("revoke", exc)
         raise HTTPException(status_code=503, detail="The invitation could not be revoked.") from exc
     return {"id": result, "status": "revoked"}
 
