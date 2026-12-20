@@ -103,6 +103,7 @@ _QUERY_FOCUS_PATTERNS = (
     ("budget", re.compile(r"\b(budgets?|prices?|pricing|costs?|fees?|currency|amounts?|rates?)\b", re.I)),
     ("deadline", re.compile(r"\b(deadline|due\s+date|delivery\s+date|closing\s+date|timeline)\b", re.I)),
     ("assignment", re.compile(r"\b(assigned\s+to|assignment|owner|responsible\s+employee|who\s+owns)\b", re.I)),
+    ("eligibility_status", re.compile(r"\b(eligibility\s+status|eligible|ineligible)\b", re.I)),
     ("qualification_reason", re.compile(r"\b(why|reason|reasons|rejected|declined|disqualified)\b", re.I)),
     ("qualification_score", re.compile(r"\b(score|scoring|priority|rank|ranking)\b", re.I)),
     ("status", re.compile(r"\b(status|stage|state|approved|qualified|pending|rejected|closed|open)\b", re.I)),
@@ -204,6 +205,17 @@ def requested_fields(query: str) -> tuple[str, ...]:
             ]
             matches.append((status_position, "qualification_status"))
 
+    eligibility_positions = [
+        match.start() for match in re.finditer(r"\b(?:eligibility|eligible|ineligible)\b", folded)
+    ]
+    for status_position in status_positions:
+        if any(abs(status_position - eligibility_position) <= 32 for eligibility_position in eligibility_positions):
+            matches = [
+                (position, field) for position, field in matches
+                if not (field == "status" and position == status_position)
+            ]
+            matches.append((status_position, "eligibility_status"))
+
     # "Why was it rejected?" asks for the saved reason; it does not need to
     # return a second generic status field unless the user asked for one.
     ordered = sorted(matches, key=lambda item: item[0])
@@ -213,6 +225,10 @@ def requested_fields(query: str) -> tuple[str, ...]:
             fields.append(field)
     if "qualification_status" in fields and "status" in fields:
         fields.remove("status")
+    if "eligibility_status" in fields and "status" in fields:
+        fields.remove("status")
+    if "assignment" in fields and "employee" in fields:
+        fields.remove("employee")
     return tuple(fields)
 
 _APPLICATION_INTENT_PATTERNS = (
@@ -268,7 +284,10 @@ _ENTITY_STOP_WORDS = _APPLICATION_SEARCH_NOISE | frozenset({
 _ENTITY_PATTERN = re.compile(
     r"\b(?P<kind>project|opportunity|deal|proposal|document|doc|employee|contact|client|team\s+member)\s+"
     r"(?:(?:named|called|titled)\s+)?"
-    r"(?P<name>[a-z0-9][a-z0-9&.'_-]*(?:\s+(?!(?:and|with|versus|vs|compared|against|for|about|regarding)\s+(?:project|opportunity|deal|proposal|document|employee|contact|client|team\s+member)\b)[a-z0-9][a-z0-9&.'_-]*){0,5})",
+    r"(?P<name>(?!(?:for|to|from|about|regarding|responsible|assigned)\b)"
+    r"[a-z0-9][a-z0-9&.'_-]*(?:\s+(?!(?:and|with|versus|vs|compared|against|for|about|regarding)\s+"
+    r"(?:project|opportunity|deal|proposal|document|employee|contact|client|team\s+member)\b)"
+    r"[a-z0-9][a-z0-9&.'_-]*){0,5})",
     re.IGNORECASE,
 )
 
@@ -306,6 +325,7 @@ _FIELD_TERMS: dict[str, tuple[str, ...]] = {
     "reference": ("reference", "reference code", "identifier", "project code"),
     "category": ("category", "categories", "project category", "project categories", "project type", "type of project"),
     "qualification_status": ("qualification", "qulification", "qualifcation", "qualifying"),
+    "eligibility_status": ("eligibility", "eligible", "ineligible"),
     "qualification_reason": ("reason", "reasons", "why", "rejected", "disqualified"),
     "qualification_score": ("score", "scoring", "rank", "ranking"),
     "priority": ("priority", "priorities"),
@@ -593,8 +613,16 @@ def _result_limit(text: str) -> int:
         return max(1, min(20, int(raw) if raw.isdigit() else words[raw]))
     explicit_count = re.search(
         r"\b(\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten)\s+"
-        r"(?:projects?|opportunities|leads|results?)\b", text, re.I,
+        r"(?:(?:latest|newest|recent|discovered|matching|available)\s+){0,3}"
+        r"(?:projects?|opportunit(?:y|ies)|leads|results?|listings?)\b", text, re.I,
     )
+    if not explicit_count:
+        explicit_count = re.search(
+            r"\b(?:latest|newest|most\s+recent|recent)\s+"
+            r"(\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten)\s+"
+            r"(?:(?:discovered|matching|available)\s+){0,2}"
+            r"(?:projects?|opportunit(?:y|ies)|leads|results?|listings?)\b", text, re.I,
+        )
     if explicit_count:
         raw = explicit_count.group(1).casefold()
         return max(1, min(20, int(raw) if raw.isdigit() else words[raw]))
@@ -770,7 +798,7 @@ def analyze_query(query: str) -> AssistantQueryPlan:
         intent = "teams"
     elif routed_intent in {"assignments", "follow_ups", "communications", "deals", "proposals", "analytics"}:
         intent = routed_intent
-    elif entity and set(fields) - {"assignment"}:
+    elif entity and fields:
         intent = "opportunities"
     elif fields and not is_knowledge_question(text) and (
         re.search(r"\b(qualif\w*|eligib\w*|approved|pending|rejected|priority|budget|deadline)\b", text, re.I)

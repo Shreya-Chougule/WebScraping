@@ -129,6 +129,31 @@ def test_local_plan_is_proposed_until_trusted_policy_is_evaluated():
     assert plan.steps[0].policy.allowed is False
 
 
+def test_explicit_workflow_preview_never_invokes_actions_or_starts_a_workflow():
+    retriever = FakeOpportunityRetriever()
+    runtime = AgentRuntime(registry_for(retriever))
+    turn = runtime.handle(
+        message="Show pending opportunities; prepare a preview; do not execute any actions.",
+        context=context(role="admin"), idempotency_key="preview-only-stabilization-001",
+    )
+    assert turn is not None
+    assert turn.plan.status == PlanStatus.PROPOSED
+    assert turn.message.startswith("Preview only. No actions were executed")
+    assert turn.plan.steps[0].execution_result == {
+        "status": "not_executed", "reason_code": "explicit_preview_only",
+    }
+    assert retriever.calls == []
+
+
+def test_local_opportunity_intent_preserves_requested_latest_result_count():
+    plan = LocalIntentRouter(registry_for(FakeOpportunityRetriever())).plan(
+        "latest 5 discovered projects"
+    )
+    assert plan is not None
+    assert plan.steps[0].action_id == "opportunities.search"
+    assert plan.steps[0].arguments["limit"] == 5
+
+
 def test_general_explanation_with_explicit_data_exclusion_is_not_routed_to_records():
     query = (
         "In one sentence, explain idempotency using a generic example; "

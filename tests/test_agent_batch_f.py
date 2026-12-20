@@ -72,6 +72,29 @@ def test_workflow_preview_explains_scope_and_expected_consequences():
     assert all("does not change records" in step.expected_consequences for step in plan.steps)
 
 
+def test_qualification_assignment_outreach_template_validates_dependencies_and_bindings():
+    runtime, planner = build_planner()
+    plan = planner.preview(
+        "Qualify, assign approved leads and prepare outreach drafts",
+        trusted_context(), runtime.policy,
+        selected_template_id="qualification-assignment-outreach",
+    )
+    by_key = {step.step_key: step for step in plan.steps}
+    assert by_key["prioritize"].depends_on == ("qualify",)
+    assert by_key["assign"].depends_on == ("prioritize",)
+    assert by_key["assign"].input_bindings["association_references"].path == "items[*].association_id"
+    drafts = [step for step in plan.steps if step.step_key.startswith("outreach-")]
+    assert len(drafts) == 5
+    for index, step in enumerate(drafts):
+        assert step.arguments["purpose"]
+        assert step.input_bindings["opportunity_reference"].source_step == "prioritize"
+        assert step.input_bindings["opportunity_reference"].path == f"items[{index}].association_id"
+        assert step.condition is not None
+        assert step.condition.operator == "exists"
+        assert step.depends_on == ("prioritize", "assign")
+        assert step.validation_error is None
+
+
 def test_conversational_workflow_reference_is_explicit_and_resolves_only_unique_requester_run():
     assert is_workflow_continuation_reference("Please continue the last workflow")
     assert is_workflow_continuation_reference("resume it")

@@ -1748,10 +1748,12 @@ def test_assistant_retry_with_same_key_replays_saved_turn_without_duplicate_mess
     assert replay.json()["generation_status"] == "replayed"
     assert replay.json()["conversation_id"] == first.json()["conversation_id"]
     assert replay.json()["message"]["id"] == first.json()["message"]["id"]
+    assert replay.json()["user_message_id"] == first.json()["user_message_id"]
 
     history = client.get(f"/chat/conversations/{first.json()['conversation_id']}")
     assert history.status_code == 200
     assert [item["role"] for item in history.json()["messages"]] == ["user", "assistant"]
+    assert history.json()["messages"][0]["id"] == first.json()["user_message_id"]
 
     changed = client.post("/chat", json={
         **request,
@@ -2446,4 +2448,68 @@ def test_chat_no_fabricated_company_claims():
     # With no KB content, must return NO_KNOWLEDGE_RESPONSE, not invent a cert
     assert "ISO" not in response.message.content or NO_KNOWLEDGE_RESPONSE in response.message.content
     assert "certified" not in response.message.content.lower() or NO_KNOWLEDGE_RESPONSE in response.message.content
+    InMemoryChatRepository.reset_for_tests(ORG_A)
+
+
+def test_latest_requested_project_count_is_returned_in_newest_first_order():
+    InMemoryChatRepository.reset_for_tests(ORG_A)
+    context = TrustedBusinessContext(
+        user_id=USER_A, organization_id=ORG_A, membership_id=f"mem-{USER_A}",
+        role="admin", team_ids=frozenset(),
+    )
+    now = datetime.now(timezone.utc)
+    rows = [{
+        "id": f"recent-{index}", "organization_id": ORG_A,
+        "title": f"Recent Project {index}", "qualifying_status": "pending_review",
+        "created_at": (now - timedelta(days=7 - index)).isoformat(),
+    } for index in range(1, 8)]
+    retriever = LocalOpportunityAssistantRetriever(
+        context=context, records_for_organization=lambda org: rows if org == ORG_A else [],
+    )
+    service = ChatService(
+        repository=InMemoryChatRepository.for_organization(ORG_A),
+        knowledge_retriever=LocalTestKnowledgeRetriever([]), provider=UnavailableProvider(),
+        context=context, application_data_retriever=retriever, local_only_retrieval=True,
+    )
+    response = service.send_message(ORG_A, USER_A, "latest 5 discovered projects", role="admin")
+    assert len(response.message.application_source_ids) == 5
+    assert response.message.application_source_ids == ["recent-7", "recent-6", "recent-5", "recent-4", "recent-3"]
+    assert "Recent Project 2" not in response.message.content
+    assert response.message.content.index("Recent Project 7") < response.message.content.index("Recent Project 6")
+    InMemoryChatRepository.reset_for_tests(ORG_A)
+
+
+def test_eligibility_status_and_assignment_are_distinct_and_not_duplicated():
+    InMemoryChatRepository.reset_for_tests(ORG_A)
+    context = TrustedBusinessContext(
+        user_id=USER_A, organization_id=ORG_A, membership_id=f"mem-{USER_A}",
+        role="admin", team_ids=frozenset(),
+    )
+    rows = [
+        {"id": "aurora", "organization_id": ORG_A, "title": "Project Aurora",
+         "eligibility_status": "eligible", "qualifying_status": "approved"},
+        {"id": "borealis", "organization_id": ORG_A, "title": "Project Borealis",
+         "eligibility_status": "pending", "qualifying_status": "pending_review", "assigned_to": None},
+    ]
+    retriever = LocalOpportunityAssistantRetriever(
+        context=context, records_for_organization=lambda org: rows if org == ORG_A else [],
+    )
+    service = ChatService(
+        repository=InMemoryChatRepository.for_organization(ORG_A),
+        knowledge_retriever=LocalTestKnowledgeRetriever([]), provider=UnavailableProvider(),
+        context=context, application_data_retriever=retriever, local_only_retrieval=True,
+    )
+    unavailable = service.send_message(
+        ORG_A, USER_A,
+        "Show eligibility status and responsible employee for Project Aurora", role="admin",
+    )
+    assert "Eligibility status:** eligible" in unavailable.message.content
+    assert "Assignment information is unavailable" in unavailable.message.content
+    assert "Project Borealis" not in unavailable.message.content
+    assert unavailable.message.content.count("Responsible employee") == 1
+    confirmed_unassigned = service.send_message(
+        ORG_A, USER_A, "Who is the responsible employee for Project Borealis?", role="admin",
+    )
+    assert "No responsible employee is currently assigned" in confirmed_unassigned.message.content
+    assert confirmed_unassigned.message.content.count("Employee") <= 1
     InMemoryChatRepository.reset_for_tests(ORG_A)

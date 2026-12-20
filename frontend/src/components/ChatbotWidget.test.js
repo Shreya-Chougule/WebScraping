@@ -1,13 +1,28 @@
 import React from 'react';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import ChatbotWidget from './ChatbotWidget';
-import { mergeConversationMessages } from './conversationHistory';
+import { mergeConversationMessages, reconcileConfirmedTurn } from './conversationHistory';
 
 test('conversation hydration merges stale reads without dropping a just-confirmed assistant reply', () => {
   const saved = [{ id: 'user', role: 'user', content: 'Question', createdAt: '2026-12-10T10:00:00Z' },
     { id: 'assistant', role: 'assistant', content: 'Answer', createdAt: '2026-12-10T10:00:01Z' }];
   const stale = [{ id: 'user', role: 'user', content: 'Question', createdAt: '2026-12-10T10:00:00Z' }];
   expect(mergeConversationMessages(saved, stale).map((message) => message.id)).toEqual(['user', 'assistant']);
+});
+
+test('turn reconciliation replaces only its optimistic ID and preserves legitimate repeated prompts', () => {
+  const existing = [
+    { id: 'saved-user-1', role: 'user', content: 'Show recent projects', createdAt: '2026-12-20T08:00:00Z' },
+    { id: 'saved-assistant-1', role: 'assistant', content: 'Earlier answer', createdAt: '2026-12-20T08:00:01Z' },
+    { id: 'optimistic-second', role: 'user', content: 'Show recent projects', createdAt: '2026-12-20T08:01:00Z' },
+  ];
+  const result = reconcileConfirmedTurn(existing, 'optimistic-second', 'saved-user-2', {
+    id: 'saved-assistant-2', role: 'assistant', content: 'Latest answer', createdAt: '2026-12-20T08:01:01Z',
+  });
+  expect(result.map((message) => message.id)).toEqual([
+    'saved-user-1', 'saved-assistant-1', 'saved-user-2', 'saved-assistant-2',
+  ]);
+  expect(result.filter((message) => message.role === 'user' && message.content === 'Show recent projects')).toHaveLength(2);
 });
 
 test('floating assistant hydrates the signed-in user’s latest conversation and resumes it', async () => {

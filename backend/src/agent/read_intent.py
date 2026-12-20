@@ -13,6 +13,18 @@ def explicit_read_only(text):
     ))
 
 
+def explicit_workflow_preview(text):
+    """True only when a plan/preview is requested and execution is expressly denied."""
+    preview = bool(re.search(r"\b(?:preview|dry[- ]run|plan only|proposed plan)\b", text, re.I))
+    no_execution = bool(re.search(
+        r"\b(?:do not|don't|never|without)\s+(?:actually\s+)?"
+        r"(?:execute|run|perform|start|launch)\b|"
+        r"\bno\s+(?:actions?|steps?|workflow)\s+(?:should\s+be\s+)?(?:executed|run|started)\b",
+        text, re.I,
+    ))
+    return preview and no_execution
+
+
 def protected_read_action(text):
     normalized = " ".join(text.strip().split())
 

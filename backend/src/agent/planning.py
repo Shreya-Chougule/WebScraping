@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from ..chat.local_intelligence import (
     classify_application_intent,
+    _result_limit,
     strip_explicit_application_data_exclusions,
 )
 from ..chat.provider import external_prompt_is_eligible
@@ -254,7 +255,11 @@ class LocalIntentRouter:
     _negotiation_history = re.compile(r"\b(show|list|review|read|get|summari[sz]e)\b.{0,70}\b(negotiation|counteroffer)\b.{0,50}\b(history|round|status|details)?\b|\bnegotiation history\b", re.I)
     _business_summary = re.compile(r"\b(business|pipeline|sales|commercial)\b.{0,60}\b(summary|metrics|performance|report)\b|\b(summarize|summarise|report on)\b.{0,60}\b(deals|proposals|pipeline|business activity)\b", re.I)
     _activity = re.compile(r"\b(today'?s?|daily|recent|business)\b.{0,60}\b(activity|activities|summary|metrics|dashboard)\b|\b(show|summari[sz]e)\b.{0,60}\b(activity|activities)\b", re.I)
-    _opportunity_read = re.compile(r"\b(show|list|display|find|search|get)\b.{0,100}\b(pending|qualified|unqualified|disqualified|projects?|opportunit\w*|freelance|leads?)\b", re.I)
+    _opportunity_read = re.compile(
+        r"\b(show|list|display|find|search|get|(?:latest|newest|most\s+recent)(?=\s+\d))\b"
+        r".{0,100}\b(pending|qualified|unqualified|disqualified|projects?|opportunit\w*|freelance|leads?)\b",
+        re.I,
+    )
     _rank_status = re.compile(r"\b(pending|approved|qualified|rejected|disqualified)\b", re.I)
     _rank_filter = re.compile(
         r"\b(budget|priority|attention|immediate|urgent|above|over|below|under|at least|minimum|maximum)\b",
@@ -1042,12 +1047,13 @@ class LocalIntentRouter:
             matches.append((match.start(), "analytics.activity_summary", {"query": text, "limit": 5}, None))
         elif self._opportunity_read.search(text) and not matches:
             match = self._opportunity_read.search(text)
+            requested_limit = min(5, _result_limit(text))
             if ((self._rank_status.search(text) or self._rank_filter.search(text))
                     and self._registry.resolve("opportunities.rank").available):
                 question = self._budget_currency_question(text)
                 matches.append((match.start(), "opportunities.rank", self._rank_arguments(text), question))
             else:
-                matches.append((match.start(), "opportunities.search", {"query": text, "limit": 5}, None))
+                matches.append((match.start(), "opportunities.search", {"query": text, "limit": requested_limit}, None))
 
         # Remove accidental duplicate detections of the same action, preserving
         # the earliest occurrence and user-requested sequence.
@@ -1112,9 +1118,9 @@ class LocalIntentRouter:
     @staticmethod
     def _rank_arguments(text: str) -> dict[str, Any]:
         args: dict[str, Any] = {"query": text, "limit": 5, "status": "approved"}
-        count_match = re.search(r"\b(?:top|best|show|list)\s+(\d{1,2})\b", text, re.I)
-        if count_match:
-            args["limit"] = min(20, max(1, int(count_match.group(1))))
+        requested_limit = _result_limit(text)
+        if requested_limit != 20:
+            args["limit"] = requested_limit
         status_match = re.search(r"\b(approved|qualified|pending|rejected|disqualified)\b", text, re.I)
         if status_match:
             status = status_match.group(1).casefold()

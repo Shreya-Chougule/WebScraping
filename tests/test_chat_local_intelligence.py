@@ -10,6 +10,7 @@ from backend.src.chat.local_intelligence import (
     entity_specific_missing_evidence,
     requested_fields,
     requested_entities,
+    _result_limit,
     needs_clarification,
     rank_knowledge_entries,
     score_text,
@@ -662,3 +663,15 @@ def test_query_plan_captures_multiple_fields_entities_filters_and_typo_tolerant_
     assert analyze_query("what is its qulification status").previous_reference is True
     assert follow_up_plan.clarification_requirement is None
     assert needs_clarification("qulification status", has_context=False)
+
+
+def test_requested_count_allows_latest_discovered_projects_and_field_deduplication():
+    assert _result_limit("latest 5 discovered projects") == 5
+    assert _result_limit("show 8 latest projects") == 8
+    assert requested_fields("Show eligibility status and the responsible employee") == (
+        "eligibility_status", "assignment",
+    )
+    assert requested_entities(
+        "Show eligibility status and responsible employee for Project Aurora"
+    ) == [("Project Aurora", ("aurora",))]
+    assert analyze_query("Who is the responsible employee for Project Borealis?").intent == "opportunities"

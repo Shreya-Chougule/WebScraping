@@ -43,6 +43,16 @@ from ..platforms.qualification import (
     validate_qualification_config,
 )
 
+_PENDING_QUALIFICATION_STATES = frozenset({
+    "pending", "pending_review", "awaiting_qualification", "awaiting_review", "in_review",
+})
+_APPROVED_QUALIFICATION_STATES = frozenset({"approved", "qualified", "accepted"})
+_REJECTED_QUALIFICATION_STATES = frozenset({"rejected", "disqualified", "declined", "ineligible"})
+
+
+def _qualification_state(row: dict[str, Any]) -> str:
+    return str(row.get("qualifying_status") or row.get("qualification_status") or "").strip().casefold()
+
 
 class AgentDomainActions:
     """Request-scoped façade over existing organization-bound services."""
@@ -684,6 +694,9 @@ class AgentDomainActions:
                     continue
             if arguments.attention_only and status != "pending" and priority != "high":
                 continue
+            eligibility_status = str(row.get("eligibility_status") or eligibility.get("status") or "pending").casefold()
+            if arguments.status == "approved" and eligibility_status != "eligible":
+                continue
             ranked.append({
                 "association_id": str(row.get("id") or ""),
                 "title": title,
@@ -691,7 +704,8 @@ class AgentDomainActions:
                 "qualification_score": float(score) if score is not None else None,
                 "priority": priority or "unknown",
                 "status": status,
-                "eligibility_status": str(row.get("eligibility_status") or eligibility.get("status") or "pending"),
+                "qualification_status": status,
+                "eligibility_status": eligibility_status,
                 "required_technologies": technologies,
                 "budget": budget,
                 "currency": currency,
@@ -824,13 +838,16 @@ class AgentDomainActions:
                     "message": "Qualification is not enabled with a valid saved organization policy. Ask an Admin to review the configuration."}
         if arguments.association_references is not None:
             association_ids = list(arguments.association_references)
+            already_evaluated_pending = 0
         else:
-            pending = self._opportunities.list_associations(qualifying_status="pending")
-            if any(row.get("organization_id") != context.organization_id for row in pending):
+            associations = self._opportunities.list_associations()
+            if any(row.get("organization_id") != context.organization_id for row in associations):
                 raise PermissionError("A qualification association was outside the trusted organization scope.")
+            pending = [row for row in associations if _qualification_state(row) in _PENDING_QUALIFICATION_STATES]
+            unevaluated = [row for row in pending if row.get("qualification_config_version") is None]
+            already_evaluated_pending = len(pending) - len(unevaluated)
             association_ids = [
-                str(row.get("id")) for row in pending
-                if row.get("id") and row.get("qualification_config_version") is None
+                str(row.get("id")) for row in unevaluated if row.get("id")
             ][:arguments.limit]
         if len(association_ids) > arguments.limit:
             raise ValueError("The batch exceeds its configured per-request limit.")
@@ -862,7 +879,16 @@ class AgentDomainActions:
                 continue
             child_key = hashlib.sha256(f"{idempotency_key}\n{association_id}".encode("utf-8")).hexdigest()
             items.append(self._evaluate_one(context, association_id, validated, child_key))
-        return {"available": True, "items": items, "message": self._evaluation_message(items)}
+        message = self._evaluation_message(items)
+        if already_evaluated_pending:
+            preserved = (
+                f" {already_evaluated_pending} pending record(s) already have a saved configuration version; "
+                "their decisions and history were preserved and not evaluated again."
+            )
+            message = ("No unevaluated pending records were selected." if not items else message) + preserved
+        return {
+            "available": True, "items": items, "message": message,
+        }
 
     @staticmethod
     def _evaluation_message(items: list[dict[str, Any]]) -> str:
@@ -2343,19 +2369,27 @@ class AgentDomainActions:
                    explanation="No priority-band evidence is recorded for the filtered opportunities.",
                    category="opportunity_priority")
 
-        evaluated = [row for row in allowed_associations if str(row.get("qualifying_status", "")).casefold()
-                     in {"approved", "qualified", "rejected", "disqualified"}]
-        qualified = sum(1 for row in allowed_associations if str(row.get("qualifying_status", "")).casefold()
-                        in {"approved", "qualified"})
+        evaluated = [row for row in allowed_associations if _qualification_state(row)
+                     in _APPROVED_QUALIFICATION_STATES | _REJECTED_QUALIFICATION_STATES]
+        qualified = sum(1 for row in allowed_associations if _qualification_state(row)
+                        in _APPROVED_QUALIFICATION_STATES)
         metric("Qualified opportunities", qualified)
 
         pending_qualification = sum(
             1 for row in allowed_associations
-            if str(row.get("qualifying_status") or "").casefold()
-            in {"pending", "pending_review", "awaiting_qualification"}
+            if _qualification_state(row) in _PENDING_QUALIFICATION_STATES
         )
 
         metric("Pending qualification", pending_qualification)
+        pending_unevaluated = sum(
+            1 for row in allowed_associations
+            if _qualification_state(row) in _PENDING_QUALIFICATION_STATES
+            and row.get("qualification_config_version") is None
+        )
+        metric("Pending qualification not yet evaluated", pending_unevaluated,
+               explanation="These records have no saved qualification configuration version and are eligible for the pending batch evaluator.")
+        metric("Pending qualification with saved evaluation", pending_qualification - pending_unevaluated,
+               explanation="These records remain pending because evidence is incomplete; their saved evaluation is preserved and is not repeated automatically.")
         if evaluated:
             metric("Opportunity qualification rate", round(qualified / len(evaluated) * 100, 1),
                    unit="percent", denominator=len(evaluated),

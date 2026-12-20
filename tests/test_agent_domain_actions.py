@@ -749,7 +749,9 @@ def test_duplicate_check_includes_only_authorized_private_intake_and_canonical_m
 
 def test_rank_uses_persisted_approved_scores_and_assignment_scope():
     repository = FakeOpportunityRepository()
-    repository.associations[0].update(qualifying_status="approved", qualification_score=86.5)
+    repository.associations[0].update(
+        qualifying_status="approved", eligibility_status="eligible", qualification_score=86.5,
+    )
     actions = build_domain(repository, assignments=FakeAssignments(visible=()))
     admin_result = actions.rank_qualified(ctx(), OpportunityRankInput(limit=5))
     assert admin_result["items"][0]["qualification_score"] == 86.5
@@ -871,6 +873,24 @@ def test_missing_qualification_configuration_fails_without_persistence():
     assert result["available"] is False
     assert "not enabled" in result["message"]
     assert repository.saved_evaluations == []
+
+
+def test_pending_batch_evaluates_only_unevaluated_pending_records_and_preserves_saved_pending_history():
+    repository = FakeOpportunityRepository()
+    saved_pending = {
+        "id": "association-saved-pending", "organization_id": ORG_A,
+        "canonical_project_id": CANONICAL, "qualifying_status": "pending_review",
+        "eligibility_status": "eligible", "qualification_config_version": 3,
+    }
+    repository.associations.append(saved_pending)
+    result = build_domain(repository).evaluate_pending(
+        ctx(), QualificationBatchInput(limit=5), idempotency_key="pending-discrepancy-001",
+    )
+    assert [item["association_id"] for item in result["items"]] == [ASSOCIATION]
+    assert len(repository.saved_evaluations) == 1
+    assert "1 pending record(s) already have a saved configuration version" in result["message"]
+    assert saved_pending["qualifying_status"] == "pending_review"
+    assert saved_pending["qualification_config_version"] == 3
 
 
 def test_qualification_history_is_admin_only_and_tenant_bound():
