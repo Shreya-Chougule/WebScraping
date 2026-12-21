@@ -84,9 +84,28 @@ def chat_status(current_user: CurrentUser = Depends(require_authenticated)):
     """Report assistant permissions and provider readiness without exposing config."""
     _, _, role = _require_chat_member(current_user)
     provider = get_provider()
+    reason_code = getattr(
+        provider, "reason_code",
+        "configured_unverified" if provider.is_available else "provider_unavailable",
+    )
+    safe_reason_messages = {
+        "configured_unverified": "External answer generation is configured; availability is confirmed only when a request succeeds.",
+        "provider_not_selected": "External answer generation is not enabled in the server configuration.",
+        "unsupported_provider": "The configured answer provider is not supported.",
+        "missing_api_key": "The server provider credential is missing.",
+        "external_processing_disabled": "External processing is disabled by server policy; local company-data retrieval remains available.",
+        "user_prompt_not_allowed": "Server policy does not allow user prompts to be processed externally.",
+        "invalid_model_id": "The configured model identifier is invalid.",
+        "invalid_provider_configuration": "The provider configuration contains an invalid setting.",
+        "provider_unavailable": "External answer generation is unavailable; authorized local retrieval may still work.",
+    }
     return {
         "can_send": role != "viewer",
         "generation_available": bool(provider.is_available),
+        "generation_reason_code": reason_code,
+        "generation_status_message": safe_reason_messages.get(
+            reason_code, "External answer generation is unavailable; authorized local retrieval may still work."
+        ),
         "external_processing_consent_required": bool(
             getattr(provider, "requires_external_processing_consent", False)
         ),

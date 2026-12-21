@@ -169,7 +169,7 @@ function ProjectExportDownload({ execution, api }) {
   </div>;
 }
 
-export default function AssistantConversation({ compact = false, sessionKey = 'assistant', title = 'Message the assistant', initialMessages, onMessagesChange, api, demoMode = false, readOnly = false, role = 'viewer', providerAvailable = false, externalProcessingConsentRequired = false, consentScope = '', initialConversationId, onConversationId }) {
+export default function AssistantConversation({ compact = false, showActivityPanels = true, onAgentActivity, sessionKey = 'assistant', title = 'Message the assistant', initialMessages, onMessagesChange, api, demoMode = false, readOnly = false, role = 'viewer', providerAvailable = false, externalProcessingConsentRequired = false, consentScope = '', initialConversationId, onConversationId }) {
   const [localMessages, setLocalMessages] = useState(initialMessages || []);
   const messages = initialMessages === undefined ? localMessages : initialMessages;
   const [draft, setDraft] = useState('');
@@ -181,11 +181,14 @@ export default function AssistantConversation({ compact = false, sessionKey = 'a
   const [externalProcessingConsent, setExternalProcessingConsent] = useState(() => readExternalConsent(consentPreferenceKey));
   const [pendingConsentMessage, setPendingConsentMessage] = useState('');
   const [agentRefreshToken, setAgentRefreshToken] = useState(0);
+  const [copiedMessageId, setCopiedMessageId] = useState('');
+  const [showScrollToLatest, setShowScrollToLatest] = useState(false);
   const requestKeyRef = useRef(null);
   const sendingRef = useRef(false);
+  const shouldFollowMessagesRef = useRef(true);
   const consentRequired = !demoMode && providerAvailable && externalProcessingConsentRequired;
   const showConsentControl = !demoMode && (externalProcessingConsentRequired || externalProcessingConsent);
-  const endRef = useRef(null);
+  const messageListRef = useRef(null);
   const inputRef = useRef(null);
 
   useEffect(() => {
@@ -211,7 +214,36 @@ export default function AssistantConversation({ compact = false, sessionKey = 'a
     };
   }, [consentPreferenceKey]);
 
-  useEffect(() => { endRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'end' }); }, [messages, loading]);
+  const scrollToLatest = (behavior = 'smooth') => {
+    const list = messageListRef.current;
+    if (!list) return;
+    list.scrollTo?.({ top: list.scrollHeight, behavior });
+    if (!list.scrollTo) list.scrollTop = list.scrollHeight;
+    shouldFollowMessagesRef.current = true;
+    setShowScrollToLatest(false);
+  };
+
+  useEffect(() => {
+    const list = messageListRef.current;
+    if (!list) return;
+    if (shouldFollowMessagesRef.current) {
+      window.requestAnimationFrame(() => scrollToLatest('smooth'));
+    } else {
+      setShowScrollToLatest(list.scrollHeight - list.scrollTop - list.clientHeight > 80);
+    }
+  }, [messages, loading]);
+
+  const copyMessage = async (message) => {
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error('Clipboard access is unavailable.');
+      await navigator.clipboard.writeText(String(message.content || ''));
+      setCopiedMessageId(message.id);
+      window.setTimeout(() => setCopiedMessageId((current) => current === message.id ? '' : current), 1400);
+    } catch {
+      setCopiedMessageId(`failed:${message.id}`);
+      window.setTimeout(() => setCopiedMessageId((current) => current === `failed:${message.id}` ? '' : current), 1800);
+    }
+  };
   const updateMessages = (update) => {
     if (onMessagesChange) onMessagesChange(update);
     else setLocalMessages(update);
@@ -221,6 +253,8 @@ export default function AssistantConversation({ compact = false, sessionKey = 'a
     const content = value.trim();
     if (!content || loading || readOnly || sendingRef.current) return;
     sendingRef.current = true;
+    shouldFollowMessagesRef.current = true;
+    setShowScrollToLatest(false);
     const consentGranted = consentRequired && externalProcessingConsent;
     if (api && (
       !requestKeyRef.current
@@ -265,6 +299,7 @@ export default function AssistantConversation({ compact = false, sessionKey = 'a
         const requestTurn = requestKeyRef.current;
         requestKeyRef.current = null;
         setAgentRefreshToken((current) => current + 1);
+        if (response.agent_plan || response.agent_execution) onAgentActivity?.();
         setConversationId(response.conversation_id);
         onConversationId?.(response.conversation_id);
         const mutationModules = new Set();
@@ -345,7 +380,12 @@ export default function AssistantConversation({ compact = false, sessionKey = 'a
 
   return (
     <div className={`assistant-conversation${compact ? ' compact' : ''}`}>
-      <div className="assistant-message-list" role="log" aria-label="Conversation" aria-live="polite" aria-relevant="additions">
+      <div className="assistant-message-list" ref={messageListRef} onScroll={(event) => {
+        const list = event.currentTarget;
+        const atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 80;
+        shouldFollowMessagesRef.current = atBottom;
+        setShowScrollToLatest(!atBottom);
+      }} role="log" aria-label="Conversation" aria-live="polite" aria-relevant="additions">
         {messages.length === 0 && !loading && (
           <div className="assistant-empty-state">
             <div className="assistant-empty-icon" aria-hidden="true">✦</div>
@@ -362,7 +402,12 @@ export default function AssistantConversation({ compact = false, sessionKey = 'a
         )}
         {messages.map((message) => (
           <article className={`assistant-message ${message.role}`} key={message.id}>
-            <div className="assistant-message-label">{message.role === 'user' ? 'You' : 'ScrapeScout Assistant'}</div>
+            <div className="assistant-message-heading">
+              <div className="assistant-message-label">{message.role === 'user' ? 'You' : 'ScrapeScout Assistant'}</div>
+              <button type="button" className="assistant-copy-message" onClick={() => copyMessage(message)} aria-label={`Copy ${message.role === 'user' ? 'your' : 'assistant'} message`} title="Copy message">
+                {copiedMessageId === message.id ? 'Copied' : copiedMessageId === `failed:${message.id}` ? 'Copy unavailable' : 'Copy'}
+              </button>
+            </div>
             <AssistantMarkdown>{userFacingMessageContent(message)}</AssistantMarkdown>
             <SourceReferences knowledge={message.knowledgeSources || []} application={message.applicationSources || []} />
             {message.agentPlan?.steps?.length > 0 && (
@@ -390,15 +435,15 @@ export default function AssistantConversation({ compact = false, sessionKey = 'a
         )}
         {loading && <div className="assistant-typing" role="status"><span className="typing-dots" aria-hidden="true">•••</span> Thinking through your question…</div>}
         {error && <div className="assistant-error" role="alert"><span>{error}</span>{!readOnly && <button type="button" onClick={() => sendMessage(requestKeyRef.current?.content || draft)}>Retry</button>}</div>}
-        <div ref={endRef} />
+        {showScrollToLatest && <button type="button" className="assistant-scroll-latest" onClick={() => scrollToLatest()} aria-label="Scroll to latest message">Latest message ↓</button>}
       </div>
-      {!demoMode && typeof api?.get === 'function' && (
+      {showActivityPanels && !demoMode && typeof api?.get === 'function' && (
         <details className={`assistant-automation-details assistant-activity-details${compact ? ' chatbot-workflow-details' : ''}`}>
           <summary>Action approvals and recent activity</summary>
           <AgentWorkflowPanel api={api} role={role} refreshToken={agentRefreshToken} />
         </details>
       )}
-      {!demoMode && typeof api?.get === 'function' && <details className="assistant-automation-details">
+      {showActivityPanels && !demoMode && typeof api?.get === 'function' && <details className="assistant-automation-details">
         <summary>Automation controls and recent runs</summary>
         <AgentAutomationPanel api={api} role={role} refreshToken={agentRefreshToken} compact />
       </details>}

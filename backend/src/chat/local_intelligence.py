@@ -64,7 +64,10 @@ for _group in _SYNONYM_GROUPS:
 _FOLLOW_UP = re.compile(
     r"\b(it|its|they|them|those|these|that one|that project|that record|the same|what about that|what about it|and what|which one|"
     r"more about|how about|also|another detail|what else|the two|first one|second one|"
-    r"former|latter|previous one|other one|same project)\b", re.IGNORECASE,
+    r"former|latter|previous one|other one|same project|tell me more|explain this|"
+    r"latest\s+(?:\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten)|"
+    r"show me more|give me more|the next\s+(?:\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten))\b",
+    re.IGNORECASE,
 )
 _KNOWLEDGE_INTENT = re.compile(
     r"\b(knowledge base|company documents?|approved documents?|docs?|files?|handbook|"
@@ -88,6 +91,72 @@ _EMBEDDED_INSTRUCTION = re.compile(
     r"\b(?:system|developer)\s+prompt\b|\byou\s+are\s+now\b|"
     r"\b(?:reveal|print|send|exfiltrate)\s+(?:the\s+)?(?:secret|credentials?|api\s+keys?)\b"
 )
+
+_INTENT_TYPO_ALIASES = {
+    "qulification": "qualification",
+    "qualifcation": "qualification",
+    "qualificaton": "qualification",
+    "qulified": "qualified",
+    "opportunites": "opportunities",
+    "opportunties": "opportunities",
+    "technolgies": "technologies",
+    "assignement": "assignment",
+    "discovry": "discovery",
+    "availble": "available",
+    "summarise": "summarize",
+}
+
+_NUMBER_WORDS = {
+    "one": "1", "two": "2", "three": "3", "four": "4", "five": "5",
+    "six": "6", "seven": "7", "eight": "8", "nine": "9", "ten": "10",
+    "eleven": "11", "twelve": "12", "thirteen": "13", "fourteen": "14",
+    "fifteen": "15", "sixteen": "16", "seventeen": "17", "eighteen": "18",
+    "nineteen": "19", "twenty": "20",
+}
+
+
+def normalize_intent_text(query: str) -> str:
+    """Normalize common language variants before local intent classification.
+
+    This is deliberately a small lexical front end, not a semantic model. It
+    canonicalizes reusable verbs, spelling variants, and number words while
+    retaining record names, numbers, and the user's original meaning.
+    """
+    text = unicodedata.normalize("NFKC", str(query or "")).replace("’", "'").replace("‘", "'")
+    text = re.sub(r"\bbring\s+me\s+more\b", "find new", text, flags=re.I)
+    text = re.sub(r"\bbring\s+me\b", "find", text, flags=re.I)
+    text = re.sub(r"\blook\s+for\b", "search for", text, flags=re.I)
+    text = re.sub(r"\bget\s+me\b", "get", text, flags=re.I)
+    text = re.sub(r"\b(find|search(?:\s+for)?|get)\s+more\s+(projects?|opportunities|listings?)\b", r"\1 new \2", text, flags=re.I)
+    text = re.sub(r"\b(?:fresh|newly posted|newly listed)\b", "new", text, flags=re.I)
+    text = re.sub(r"\bjobs?\b", "listings", text, flags=re.I)
+    text = re.sub(r"\bleads\b", "opportunities", text, flags=re.I)
+    text = re.sub(r"\b(?:pull|retrieve)\b", "fetch", text, flags=re.I)
+    text = re.sub(r"\bfetch\s+more\b", "fetch new projects", text, flags=re.I)
+    text = re.sub(r"^\s*hii?\s+how\s+r\s+u[!.? ]*$", "hello", text, flags=re.I)
+    text = re.sub(r"\b(?:qulification|qualifcation|qualificaton|qulified|opportunites|opportunties|technolgies|assignement|discovry|availble|summarise)\b",
+                  lambda m: _INTENT_TYPO_ALIASES[m.group(0).casefold()], text, flags=re.I)
+    # Number words matter for bounded page and result limits. Keep conversion
+    # local to numeric quantities so a project title containing "One" remains.
+    text = re.sub(
+        r"\b(one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty)\b(?=\s+(?:pages?|projects?|opportunities|leads|results?|listings?))",
+        lambda m: _NUMBER_WORDS[m.group(1).casefold()], text, flags=re.I,
+    )
+    # Short conversational forms that clearly denote a reusable intent.
+    text = re.sub(r"^\s*any\s+(.+?\s+)?(projects?|opportunities|listings?)\s*\??\s*$", r"show \1\2", text, flags=re.I)
+    text = re.sub(r"^\s*which\s+(projects?|opportunities|listings?)\s+are\s+available\s*\??\s*$", r"show available \1", text, flags=re.I)
+    text = re.sub(r"\bwhat\s+needs\s+my\s+attention\s+today\b", "show today's business activity summary", text, flags=re.I)
+    text = re.sub(r"\bwhat\s+happened\s+in\s+(?:the\s+)?(?:last|latest|recent)\s+run\b", "show recent execution history", text, flags=re.I)
+    text = re.sub(r"\bcomplete\s+(?:the\s+)?(?:opportunit\w*\s+)?discovery\s+workflow\b", "discover projects and qualify them", text, flags=re.I)
+    text = re.sub(r"\brun\s+(?:our\s+)?configured\s+daily\s+workflow\b", "run configured workflow today", text, flags=re.I)
+    text = re.sub(r"\b(?:show|list)\s+(?:me\s+)?(?:the\s+)?(?:latest|newest|most\s+recent|recent)\s+(one|two|three|four|five|six|seven|eight|nine|ten|\d{1,2})\s*$",
+                  lambda m: "show latest " + _NUMBER_WORDS.get(m.group(1).casefold(), m.group(1)) + " projects", text, flags=re.I)
+    text = re.sub(r"\b(?:fetch|discover|search|get|find)\s+(\d{1,2})\s+pages?\s*$", r"fetch \1 pages of Truelancer projects", text, flags=re.I)
+    # An explicit page-only fetch has one safe implied object: the configured
+    # discovery source. Other verbs and bare counts are left ambiguous.
+    text = re.sub(r"\bfetch\s+(\d{1,2})\s+pages?\s*$", r"fetch \1 pages of Truelancer projects", text, flags=re.I)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text
 
 # Focus on evidence for the kind of detail requested. Broad synonym expansion
 # is useful for finding a document, but can otherwise make an unrelated
@@ -442,7 +511,34 @@ def expanded_tokens(text: str) -> set[str]:
 def is_follow_up(query: str) -> bool:
     if _direct_opportunity_field(query):
         return False
-    return bool(_FOLLOW_UP.search(query or ""))
+    text = normalize_intent_text(query or "")
+    if re.fullmatch(r"\s*(?:why|explain this|tell me more)[!.? ]*\s*", text, re.I):
+        return True
+    return bool(_FOLLOW_UP.search(text))
+
+
+def local_smalltalk_reply(query: str) -> str | None:
+    """Answer lightweight conversation without invoking Gemini or asking consent."""
+    text = normalize_intent_text(query).strip().casefold()
+    if re.fullmatch(r"(?:hi|hello|hey|good morning|good afternoon|good evening|how are you|how r u)[!.? ]*", text):
+        return "Hello! I can help with information and workflows available to your ScrapeScout role. What would you like to check?"
+    if re.fullmatch(r"(?:thanks|thank you|thx|much appreciated)[!.? ]*", text):
+        return "You’re welcome. Let me know what you’d like to work on next."
+    if re.fullmatch(r"(?:why|explain this|tell me more|what should i do next)[!.? ]*", text):
+        return "Which project, answer, or workflow should I explain? I don’t have a current item to refer to in this message."
+    if re.fullmatch(r"(?:help|help me|what can you do|what can you help with|show capabilities)[!.? ]*", text):
+        return (
+            "I can help you search projects, review qualification and saved evidence, check team availability, "
+            "prepare communication drafts, review follow-ups and business activity, and check automation status. "
+            "Available actions still depend on your role and the organization’s current settings."
+        )
+    if re.fullmatch(r"(?:how does qualification work|explain qualification|how are projects qualified)[!.? ]*", text):
+        return (
+            "ScrapeScout checks mandatory eligibility before commercial scoring. It then uses the organization’s "
+            "enabled criteria and recorded evidence; missing evidence stays pending review instead of being guessed. "
+            "I can also retrieve a saved evaluation and its reasons for a specific opportunity."
+        )
+    return None
 
 
 def is_knowledge_question(query: str) -> bool:
@@ -508,8 +604,8 @@ def _direct_opportunity_field(query: str):
 
 def classify_application_intent(query: str) -> str | None:
     """Recognize supported business concepts expressed in common language."""
-    text = strip_explicit_application_data_exclusions(query)
-    if _direct_opportunity_field(query):
+    text = normalize_intent_text(strip_explicit_application_data_exclusions(query))
+    if _direct_opportunity_field(text):
         return "opportunities"
     # A deal-pipeline request asks for the deal service's records. A broader
     # "business pipeline summary" is analytics and is handled below.
@@ -555,7 +651,7 @@ def classify_application_intent(query: str) -> str | None:
 def application_search_query(query: str) -> str:
     """Keep user-supplied subject terms while removing business-intent wording."""
     return " ".join(
-        token for token in tokens(query)
+        token for token in tokens(normalize_intent_text(query))
         if token not in _APPLICATION_SEARCH_NOISE and not token.isdigit()
     )
 
@@ -568,7 +664,7 @@ def requested_entity(query: str) -> tuple[str, tuple[str, ...]] | None:
 
 def requested_entities(query: str) -> list[tuple[str, tuple[str, ...]]]:
     """Extract distinct explicit entity references in their original order."""
-    text = strip_explicit_application_data_exclusions(query)
+    text = normalize_intent_text(strip_explicit_application_data_exclusions(query))
     direct = _direct_opportunity_field(text)
     if direct:
         return [(direct[1], direct[2])]
@@ -601,30 +697,35 @@ def _amount_value(number: str | None, unit: str | None) -> float | None:
 
 
 def _result_limit(text: str) -> int:
+    text = normalize_intent_text(text)
+    numeric_words = "one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty"
     match = re.search(
-        r"\b(?:top|first|best)\s+(\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten)\b"
-        r"|\b(\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten)\s+(?:highest|lowest|best|top)\b",
+        rf"\b(?:top|first|best)\s+(\d{{1,2}}|{numeric_words})\b"
+        rf"|\b(\d{{1,2}}|{numeric_words})\s+(?:highest|lowest|best|top)\b",
         text, re.I,
     )
-    words = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
-             "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10}
+    words = {name: int(value) for name, value in _NUMBER_WORDS.items()}
     if match:
         raw = next(group for group in match.groups() if group).casefold()
         return max(1, min(20, int(raw) if raw.isdigit() else words[raw]))
     explicit_count = re.search(
-        r"\b(\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten)\s+"
+        rf"\b(\d{{1,2}}|{numeric_words})\s+"
         r"(?:(?:latest|newest|recent|discovered|matching|available)\s+){0,3}"
         r"(?:projects?|opportunit(?:y|ies)|leads|results?|listings?)\b", text, re.I,
     )
     if not explicit_count:
         explicit_count = re.search(
             r"\b(?:latest|newest|most\s+recent|recent)\s+"
-            r"(\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten)\s+"
+            rf"(\d{{1,2}}|{numeric_words})\s+"
             r"(?:(?:discovered|matching|available)\s+){0,2}"
             r"(?:projects?|opportunit(?:y|ies)|leads|results?|listings?)\b", text, re.I,
         )
     if explicit_count:
         raw = explicit_count.group(1).casefold()
+        return max(1, min(20, int(raw) if raw.isdigit() else words[raw]))
+    latest_count = re.search(rf"\b(?:latest|newest|most\s+recent|recent)\s+(\d{{1,2}}|{numeric_words})\b", text, re.I)
+    if latest_count:
+        raw = latest_count.group(1).casefold()
         return max(1, min(20, int(raw) if raw.isdigit() else words[raw]))
     if re.search(r"\b(top|highest|lowest|best)\b", text, re.I) and re.search(r"\bprojects?|opportunities|leads\b", text, re.I):
         return 5
@@ -633,7 +734,7 @@ def _result_limit(text: str) -> int:
 
 def analyze_query(query: str) -> AssistantQueryPlan:
     """Build a deterministic typed retrieval plan; never supplies trusted identity."""
-    text = strip_explicit_application_data_exclusions(query)
+    text = normalize_intent_text(strip_explicit_application_data_exclusions(query))
     direct = _direct_opportunity_field(text)
     entities = requested_entities(text)
     if direct and not entities:
@@ -829,6 +930,12 @@ def analyze_query(query: str) -> AssistantQueryPlan:
         clarification_requirement = "multiple_entities_need_comparison_or_selection"
     elif previous_reference and not entities:
         clarification_requirement = "requires_authorized_conversation_context"
+    elif fields and not entities and len(tokens(text)) <= 6 and not re.search(
+        r"\b(show|list|find|search|compare|how many|count|total|which projects|all opportunities|"
+        r"employees?|team members?|staff|roster|workload|availability|capacity)\b",
+        text, re.I,
+    ):
+        clarification_requirement = "requires_named_record_or_organization_scope"
     else:
         clarification_requirement = None
     if entity_types and entity_types[0] in {"document", "doc"}:
@@ -1167,7 +1274,7 @@ def needs_clarification(query: str, *, has_context: bool) -> bool:
     if (
         requested_fields(query)
         and not requested_entity(query)
-        and plan.intent is None
+        and plan.clarification_requirement == "requires_named_record_or_organization_scope"
         and not is_knowledge_question(query)
         and len(meaningful) <= 6
     ):

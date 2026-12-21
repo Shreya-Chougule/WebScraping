@@ -6,6 +6,7 @@ import { mergeConversationMessages } from './conversationHistory';
 export default function ChatbotWidget({ api, demoMode = false, readOnly = false, currentUser, hideWhenFullPage = false }) {
   const [open, setOpen] = useState(false);
   const [minimized, setMinimized] = useState(false);
+  const [expanded, setExpanded] = useState(false);
   const [providerStatus, setProviderStatus] = useState(null);
   const [savedMessages, setSavedMessages] = useState([]);
   const [conversation, setConversation] = useState(null);
@@ -123,11 +124,12 @@ export default function ChatbotWidget({ api, demoMode = false, readOnly = false,
 
   return (
     <div className="chatbot-widget">
-        <section ref={panelRef} hidden={!open} className={`chatbot-panel${minimized ? ' minimized' : ''}`} id="scrapescout-chat-panel" aria-label="ScrapeScout chatbot" aria-hidden={!open}>
+        <section ref={panelRef} hidden={!open} className={`chatbot-panel${minimized ? ' minimized' : ''}${expanded ? ' expanded' : ''}`} id="scrapescout-chat-panel" aria-label="ScrapeScout chatbot" aria-hidden={!open}>
           <header className="assistant-panel-header chatbot-header">
             <div><strong>ScrapeScout Assistant</strong><span><i className="assistant-status-dot" />{demoMode ? ' Local demo · synthetic data' : readOnly ? ' Your saved conversations are available to review' : ' Private company information stays within ScrapeScout'}</span></div>
             <div className="chatbot-header-actions">
-              <button type="button" aria-label={minimized ? 'Expand chat' : 'Minimize chat'} onClick={() => setMinimized((value) => !value)}>{minimized ? '□' : '−'}</button>
+              <button type="button" aria-label={expanded ? 'Restore chat size' : 'Expand chat'} title={expanded ? 'Restore chat size' : 'Expand chat'} onClick={() => { setExpanded((value) => !value); setMinimized(false); }}>{expanded ? '↙' : '↗'}</button>
+              <button type="button" aria-label={minimized ? 'Restore chat' : 'Minimize chat'} title={minimized ? 'Restore chat' : 'Minimize chat'} onClick={() => { setMinimized((value) => !value); setExpanded(false); }}>{minimized ? '□' : '−'}</button>
               <button type="button" aria-label="Close chat" onClick={closeChat}>×</button>
             </div>
           </header>

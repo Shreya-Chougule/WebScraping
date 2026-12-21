@@ -14,6 +14,9 @@ from backend.src.chat.local_intelligence import (
     needs_clarification,
     rank_knowledge_entries,
     score_text,
+    normalize_intent_text,
+    contextualize_query,
+    is_follow_up,
 )
 from backend.src.chat.provider import GenerationResult
 from backend.src.chat.repository import InMemoryChatRepository
@@ -28,6 +31,15 @@ from backend.src.chat.application_retriever import LocalOpportunityAssistantRetr
 
 ORG = "assistant-local-quality-org"
 USER = "assistant-local-quality-user"
+
+
+def test_local_intent_normalization_covers_synonyms_typos_and_contextual_limits():
+    assert normalize_intent_text("look for fresh jobs") == "search for new listings"
+    assert normalize_intent_text("bring me more projects") == "find new projects"
+    assert normalize_intent_text("fetch two pages") == "fetch 2 pages of Truelancer projects"
+    assert normalize_intent_text("qulification status") == "qualification status"
+    assert is_follow_up("latest three")
+    assert contextualize_query("show me the latest three", ["Find web development projects"], ["React portal"]) == "show me the latest three Project React portal"
 
 
 def _documents():
@@ -661,7 +673,7 @@ def test_query_plan_captures_multiple_fields_entities_filters_and_typo_tolerant_
     follow_up_plan = analyze_query("qulification status")
     assert follow_up_plan.previous_reference is False
     assert analyze_query("what is its qulification status").previous_reference is True
-    assert follow_up_plan.clarification_requirement is None
+    assert follow_up_plan.clarification_requirement == "requires_named_record_or_organization_scope"
     assert needs_clarification("qulification status", has_context=False)
 
 

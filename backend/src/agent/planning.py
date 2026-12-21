@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from ..chat.local_intelligence import (
     classify_application_intent,
+    normalize_intent_text,
     _result_limit,
     strip_explicit_application_data_exclusions,
 )
@@ -115,7 +116,6 @@ class GeminiActionPlanningBoundary:
     def is_available(self) -> bool:
         return bool(
             self._enabled and self._transport is not None
-            and self._allow_external_data
             and "user_prompt" in self._allowed_data_classes
         )
 
@@ -171,7 +171,7 @@ class LocalIntentRouter:
         re.I,
     )
     _automation_history = re.compile(r"\b(show|review|list|what happened|activities?)\b.{0,90}\b(automated|automation|workflow runs?)\b|\bautomated activities\b", re.I)
-    _execution_history = re.compile(r"\b(show|review|list|summari[sz]e|what happened)\b.{0,90}\b(scraping activity|discovery runs?|assistant action executions?|execution history)\b|\b(scraping activity|discovery run history|assistant execution history)\b", re.I)
+    _execution_history = re.compile(r"\b(show|review|list|summari[sz]e|what happened|recent)\b.{0,90}\b(scraping activity|discovery runs?|assistant action executions?|execution history)\b|\b(scraping activity|discovery run history|assistant execution history|recent execution history)\b", re.I)
     _automation_approvals = re.compile(r"\b(which|what|show|list)\b.{0,60}\b(workflows?|actions?)\b.{0,50}\b(require|need|await|pending)\b.{0,30}\b(approval|review)\b|\bapproval requirements\b", re.I)
     _automation_run_now = re.compile(r"\b(run|execute|start)\b.{0,70}\b(workflow|automation|report|review)\b.{0,40}\b(now|today|immediately)\b|\b(run now)\b", re.I)
     _automation_schedule = re.compile(r"\b(schedule|set up|configure)\b.{0,120}\b(qualification|business report|deal review|follow[- ]?up review|proposal review|workflow|discovery|every day|daily|weekly|monthly|tomorrow)\b|\b(daily|weekly|monthly)\b.{0,50}\b(discovery|truelancer)\b|\b(enable|start|turn on)\b.{0,80}\b(daily|weekly|monthly)\b.{0,50}\b(discovery|truelancer)\b|\b(?:run|repeat|do)\b.{0,80}\b(?:tomorrow|once|one[- ]time|on\s+20\d{2}-\d{2}-\d{2})\b", re.I)
@@ -207,7 +207,9 @@ class LocalIntentRouter:
     _team_availability = re.compile(
         r"\b(team availability|available employees|employees\s+(?:are\s+)?available|"
         r"who is available|who's available|who has capacity|employee workload|"
-        r"lowest workload|least workload|overloaded employees?|employees? with (?:available )?capacity)\b",
+        r"lowest workload|least workload|overloaded employees?|employees? with (?:available )?capacity|"
+        r"everyone'?s workload|team workload|what is my team working on)\b",
+        # Organization/team workload is read through the same scoped roster service.
         re.I,
     )
     _team_members = re.compile(r"\b(show|list|find)\b.{0,50}\b(eligible employees|team members|employees|staff)\b", re.I)
@@ -273,7 +275,7 @@ class LocalIntentRouter:
     def plan(self, message: str) -> AgentActionPlan | None:
         if not isinstance(message, str) or not message.strip():
             return self._clarification("What would you like me to do?")
-        text = " ".join(strip_explicit_application_data_exclusions(message).split())
+        text = normalize_intent_text(strip_explicit_application_data_exclusions(message))
         if len(text) > 4000:
             return self._unsupported("This request is too long to route safely.")
 
@@ -436,7 +438,12 @@ class LocalIntentRouter:
         ))
         discovery_has_filter = bool(discovery_filters.get("technology") and has_budget_filter) or bool(
             re.search(r"\b(new|latest|recent|Truelancer)\b", text, re.I)
-        )
+        ) or bool(re.search(
+            r"\b(website|web\s+application|web\s+app|web\s+development|mobile\s+application|mobile\s+app|"
+            r"custom\s+software|software|saas|machine\s+learning|ai\s*/?\s*ml|ai\s+agent|ai\s+automation|chatbot|"
+            r"workflow\s+automation|business\s+process\s+automation|api\s+integration|system\s+integration|ui\s*/?\s*ux)\b",
+            text, re.I,
+        )) or bool(discovery_filters.get("technology") and not self._rank_status.search(text))
         if self._discovery.search(text) and (
             self._explicit_discovery.search(text) or compound_workflow or discovery_has_filter
         ):
@@ -1138,7 +1145,7 @@ class LocalIntentRouter:
             args["attention_only"] = True
         service_match = re.search(
             r"\b(web application|web development|mobile application|mobile app|custom software|SaaS|"
-            r"AI(?:/ML| agent| chatbot)?|workflow automation|API development|UI/UX)\b", text, re.I,
+            r"AI(?:/ML| agent| chatbot| automation)?|workflow automation|API development|UI/UX)\b", text, re.I,
         )
         if service_match:
             args["service"] = service_match.group(1)
@@ -1178,7 +1185,7 @@ class LocalIntentRouter:
         pages_match = re.search(r"\b(?:first\s+)?([1-3])\s+pages?\b", text, re.I)
         category_match = re.search(
             r"\b(website|web\s+application|web\s+app|web\s+development|mobile\s+application|mobile\s+app|"
-            r"custom\s+software|software|saas|machine\s+learning|ai\s*/?\s*ml|ai\s+agent|"
+            r"custom\s+software|software|saas|machine\s+learning|ai\s*/?\s*ml|ai\s+agent|ai\s+automation|"
             r"chatbot|workflow\s+automation|business\s+process\s+automation|api\s+integration|"
             r"system\s+integration|ui\s*/?\s*ux)\b", text, re.I,
         )
@@ -1189,6 +1196,7 @@ class LocalIntentRouter:
             "mobile_application": "mobile_application", "mobile_app": "mobile_application",
             "custom_software": "software", "machine_learning": "ai_ml", "ai_ml": "ai_ml",
             "ai_agent": "ai_ml", "chatbot": "ai_ml", "workflow_automation": "automation",
+            "ai_automation": "automation",
             "business_process_automation": "automation", "api_integration": "api_integration",
             "system_integration": "api_integration", "ui_ux": "ui_ux",
         }

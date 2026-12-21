@@ -89,6 +89,88 @@ def registry_for(retriever=None):
     return build_agent_action_registry(retriever or FakeOpportunityRetriever())
 
 
+def _natural_language_action_cases():
+    cases = []
+    for verb in ("fetch", "discover", "find", "search for"):
+        for subject in ("React projects", "AI automation opportunities", "new website projects",
+                        "mobile app projects", "software development projects"):
+            cases.append((f"{verb} {subject}", "discovery.run"))
+    for verb in ("show", "list", "display"):
+        for subject in ("projects", "qualified opportunities", "recent projects",
+                        "projects requiring Python", "the latest five discovered projects"):
+            cases.append((f"{verb} {subject}", "opportunities.search"))
+    for verb in ("qualify", "evaluate", "score"):
+        for subject in ("the pending projects", "these opportunities", "all leads",
+                        "the latest projects", "unqualified projects"):
+            cases.append((f"{verb} {subject}", "qualification.evaluate_batch"))
+    cases.extend((prompt, action) for prompt, action in (
+        ("fetch more", "discovery.run"),
+        ("who is available", "team.availability"), ("who has capacity", "team.availability"),
+        ("show employee workload", "team.availability"), ("list eligible employees", "team.eligible_employees"),
+        ("find available employees", "team.availability"), ("show overloaded employees", "team.availability"),
+        ("who has the lowest workload", "team.availability"), ("show team availability", "team.availability"),
+        ("employees available for assignment", "team.availability"), ("show everyone's workload", "team.availability"),
+        ("assign this project to an available employee", "assignments.create"),
+        ("assign approved opportunities to available employees", "assignments.auto_assign_qualified"),
+        ("reassign the project to an employee", "assignments.reassign"),
+        ("recommend an employee for this project", "assignments.recommend"),
+        ("show assignment history for this project", "assignments.history"),
+        ("assign the selected project", "assignments.create"),
+        ("allocate qualified opportunities round robin", "assignments.auto_assign_qualified"),
+        ("who should own this opportunity", "assignments.recommend"),
+        ("add a collaborator to this project", "assignments.collaborator_add"),
+        ("show unassigned opportunities", "assignments.unassigned"),
+        ("prepare an outreach message", "communications.prepare_outreach"),
+        ("draft an email for this project", "communications.prepare_outreach"),
+        ("write an outreach email", "communications.prepare_outreach"),
+        ("show communication history", "communications.history"),
+        ("show message history", "communications.history"),
+        ("list communication templates", "communications.templates"),
+        ("show templates", "communications.templates"),
+        ("show contacts for this project", "communications.contacts"),
+        ("prepare a reply to the client", "communications.prepare_reply"),
+        ("review the client reply", "communications.review_reply"),
+        ("show pending follow-ups", "follow_ups.list"), ("list upcoming follow-up tasks", "follow_ups.list"),
+        ("show overdue reminders", "reminders.list"), ("schedule follow-ups for the pending clients", "follow_ups.schedule"),
+        ("cancel follow-up task", "follow_ups.cancel"), ("show escalations", "escalations.list"),
+        ("create an escalation", "escalations.create"), ("resolve the escalation", "escalations.resolve"),
+        ("remind me to review the project", "reminders.create"), ("show reminders", "reminders.list"),
+        ("show active deals", "deals.read"), ("list deals in negotiation", "deals.read"),
+        ("show deal pipeline", "deals.read"), ("show deal history", "deals.history"),
+        ("create a deal", "deals.create"), ("prepare a proposal", "proposals.create_draft"),
+        ("show proposal history", "proposals.history"), ("show pricing details", "pricing.read"),
+        ("review negotiation history", "negotiations.list"), ("summarize the business pipeline", "analytics.business_summary"),
+        ("summarise today business activity", "analytics.business_summary"),
+        ("show what happened in the last run", "execution.history"),
+        ("show recent execution history", "execution.history"), ("show notifications", "notifications.list"),
+        ("list unread notifications", "notifications.list"), ("show automation status", "automation.get_config"),
+        ("show provider budget remaining", "automation.get_config"),
+        ("show which actions require approval", "automation.get_config"),
+        ("run configured workflow today", "automation.run"), ("pause automation", "automation.pause"),
+    ))
+    assert len(cases) >= 100
+    return cases
+
+
+@pytest.mark.parametrize("prompt, expected_action", _natural_language_action_cases())
+def test_natural_language_intent_matrix_routes_more_than_one_hundred_prompt_variants(prompt, expected_action):
+    plan = LocalIntentRouter(registry_for()).plan(prompt)
+    assert plan is not None and plan.steps, prompt
+    assert plan.steps[0].action_id == expected_action, prompt
+
+
+def test_short_discovery_and_contextual_limit_normalization_are_bounded():
+    planner = LocalIntentRouter(registry_for())
+    page_fetch = planner.plan("fetch two pages")
+    assert page_fetch.steps[0].action_id == "discovery.run"
+    assert page_fetch.steps[0].arguments["max_pages"] == 2
+    latest = planner.plan("list the latest five")
+    assert latest.steps[0].action_id == "opportunities.search"
+    assert latest.steps[0].arguments["limit"] == 5
+    typo = planner.plan("qulification status")
+    assert analyze_query("qulification status").fields == ("qualification_status",)
+
+
 def test_registry_has_unique_stable_ids_and_explicit_availability():
     registry = registry_for()
     ids = registry.identifiers()
@@ -694,7 +776,7 @@ def test_gemini_boundary_sends_only_prompt_and_non_sensitive_action_metadata():
     assert validate_structured_proposal(proposal, registry).status == PlanStatus.PROPOSED
 
 
-def test_gemini_boundary_requires_consent_and_external_data_policy():
+def test_gemini_boundary_requires_explicit_prompt_allowlist_and_consent():
     class MockTransport:
         calls = 0
 
@@ -707,8 +789,12 @@ def test_gemini_boundary_requires_consent_and_external_data_policy():
         transport, enabled=True, allow_external_data=False,
         allowed_data_classes=frozenset({"user_prompt"}),
     )
-    with pytest.raises(PlanningUnavailable):
-        boundary.propose(message="Show pending opportunities", registry=registry_for(), external_processing_consent=True)
+    assert boundary.is_available
+    proposal = boundary.propose(
+        message="Show pending opportunities", registry=registry_for(),
+        external_processing_consent=True,
+    )
+    assert proposal.steps[0].action_id == "opportunities.search"
     boundary = GeminiActionPlanningBoundary(
         transport, enabled=True, allow_external_data=True,
         allowed_data_classes=frozenset({"user_prompt"}),
@@ -717,7 +803,7 @@ def test_gemini_boundary_requires_consent_and_external_data_policy():
         boundary.propose(message="Show pending opportunities", registry=registry_for(), external_processing_consent=False)
     with pytest.raises(PlanningUnavailable):
         boundary.propose(message="Send the client confidential records", registry=registry_for(), external_processing_consent=True)
-    assert transport.calls == 0
+    assert transport.calls == 1
 
 
 def test_provider_proposals_with_unknown_actions_or_identity_fields_are_rejected():

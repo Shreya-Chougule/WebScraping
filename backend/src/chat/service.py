@@ -51,6 +51,19 @@ _KNOWLEDGE_SOURCE_QUERY = re.compile(
     r"\bwhere\s+(?:is|are|did)\b.{0,60}\b(?:documented|listed|mentioned|recorded)\b",
     re.IGNORECASE,
 )
+
+
+def _provider_failure_message(exc: GeminiProviderError) -> tuple[str, str]:
+    """Convert sanitized provider codes to actionable user-facing failures."""
+    responses = {
+        "rate_limited": ("The external answer service is rate limited. Your message is saved; try again later.", "rate_limited"),
+        "timeout": ("The external answer service took too long to respond. Your message is saved; retrying this turn is safe.", "unavailable"),
+        "authentication_failed": ("The server could not authenticate with its configured answer service. An administrator should review provider access.", "unavailable"),
+        "model_unavailable": ("The configured answer model is unavailable. An administrator should verify the model setting.", "unavailable"),
+        "upstream_server_error": ("The external answer service is temporarily unavailable. Your message is saved; try again shortly.", "unavailable"),
+        "invalid_response": ("The external answer service returned an unusable response. Your message is saved; retrying later is safe.", "unavailable"),
+    }
+    return responses.get(exc.code, (PROVIDER_UNAVAILABLE_RESPONSE, "unavailable"))
 from .local_intelligence import (
     analyze_query,
     application_search_query,
@@ -63,6 +76,7 @@ from .local_intelligence import (
     needs_clarification,
     entity_matches_text,
     entity_specific_missing_evidence,
+    local_smalltalk_reply,
     requested_entities,
     rank_knowledge_entries,
     requested_entity,
@@ -1070,7 +1084,19 @@ class ChatService:
                 generation_status="escalated",
             )
 
-        if needs_clarification(message_text, has_context=has_local_context) and not pre_escalation_plan.intent:
+        # Small talk and generic help are answered locally before optional
+        # Gemini planning/generation so they never trigger external consent.
+        if not has_local_context:
+            local_reply = local_smalltalk_reply(message_text)
+            if local_reply:
+                return persist_local_response(
+                    conversation=conv, now=now, content=local_reply,
+                    generation_status="local_only",
+                )
+
+        if needs_clarification(message_text, has_context=has_local_context) and (
+            not pre_escalation_plan.intent or pre_escalation_plan.clarification_requirement
+        ):
             assistant_msg = ChatMessage(
                 id=assistant_message_id or str(uuid.uuid4()), conversation_id=conv.id,
                 role=MessageRole.ASSISTANT,
@@ -1487,19 +1513,18 @@ class ChatService:
             try:
                 result = self._provider.generate(gen_context)
             except GeminiProviderError as exc:
-                rate_limited = "rate limit" in str(exc).casefold()
+                failure_message, failure_status = _provider_failure_message(exc)
                 assistant_msg = ChatMessage(
                     id=assistant_message_id or str(uuid.uuid4()), conversation_id=conv.id,
                     role=MessageRole.ASSISTANT,
-                    content=("Gemini is temporarily rate limited. Try again later."
-                             if rate_limited else PROVIDER_UNAVAILABLE_RESPONSE),
+                    content=failure_message,
                     created_at=now,
                 )
                 self._repository.add_message(assistant_msg)
                 return ChatResponse(
                     conversation_id=conv.id, message=assistant_msg,
                     user_message_id=user_msg.id, user_message_created_at=user_msg.created_at,
-                    generation_status="rate_limited" if rate_limited else "unavailable",
+                    generation_status=failure_status,
                 )
             assistant_msg = ChatMessage(
                 id=assistant_message_id or str(uuid.uuid4()), conversation_id=conv.id,
@@ -1632,19 +1657,18 @@ class ChatService:
         try:
             result = self._provider.generate(gen_context)
         except GeminiProviderError as exc:
-            rate_limited = "rate limit" in str(exc).casefold()
+            failure_message, failure_status = _provider_failure_message(exc)
             assistant_msg = ChatMessage(
                 id=assistant_message_id or str(uuid.uuid4()), conversation_id=conv.id,
                 role=MessageRole.ASSISTANT,
-                content=("Gemini is temporarily rate limited. Try again later."
-                         if rate_limited else PROVIDER_UNAVAILABLE_RESPONSE),
+                content=failure_message,
                 created_at=now,
             )
             self._repository.add_message(assistant_msg)
             return ChatResponse(
                 conversation_id=conv.id, message=assistant_msg,
                 user_message_id=user_msg.id, user_message_created_at=user_msg.created_at,
-                generation_status="rate_limited" if rate_limited else "unavailable",
+                generation_status=failure_status,
             )
         approved_source_ids = {source_id for source_id in source_ids if source_id}
         used_source_ids = [

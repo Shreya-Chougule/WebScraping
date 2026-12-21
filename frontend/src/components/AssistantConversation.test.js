@@ -65,6 +65,22 @@ test('demo chat reports API failure without using the browser mock provider', as
   expect(screen.getByLabelText('Message the assistant')).toHaveValue('Tell me about the organization.');
 });
 
+test('each message can be copied with brief confirmation', async () => {
+  const writeText = jest.fn().mockResolvedValue(undefined);
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+  const api = { post: jest.fn().mockResolvedValue({
+    conversation_id: 'copy-conversation', user_message_id: 'saved-user',
+    message: { id: 'saved-assistant', role: 'assistant', content: 'A concise saved answer.', created_at: '2026-12-20T12:00:00Z' },
+  }) };
+  render(<AssistantConversation api={api} demoMode />);
+  fireEvent.change(screen.getByLabelText('Message the assistant'), { target: { value: 'A synthetic question.' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Send message' }));
+  const copy = await screen.findByRole('button', { name: 'Copy assistant message' });
+  fireEvent.click(copy);
+  await waitFor(() => expect(writeText).toHaveBeenCalledWith('A concise saved answer.'));
+  expect(await screen.findByRole('button', { name: 'Copy assistant message' })).toHaveTextContent('Copied');
+});
+
 test('retrying a failed chat turn reuses the request key and does not duplicate its visible user message', async () => {
   const failure = new Error('service unavailable');
   failure.status = 503;
