@@ -1,5 +1,5 @@
 import React from 'react';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import AIAssistantPage from './AIAssistantPage';
 
 test('full-page assistant does not show backend exception text in conversation history errors', async () => {
@@ -10,7 +10,7 @@ test('full-page assistant does not show backend exception text in conversation h
     }),
   };
   render(<AIAssistantPage api={api} currentUser={{ id: 'synthetic-user', role: 'admin' }} />);
-  expect(await screen.findByRole('alert')).toHaveTextContent('I couldn’t load your saved conversations. Please try again.');
+  expect(await screen.findByText('I couldn’t load your saved conversations. Please try again.')).toHaveAttribute('role', 'alert');
   expect(screen.queryByText(/PostgREST|stack trace|internal-row-uuid/i)).not.toBeInTheDocument();
 });
 
@@ -32,6 +32,25 @@ test('full-page assistant reflects Gemini readiness and offers the approved cons
   fireEvent.click((await screen.findAllByRole('button', { name: /New Chat/i }))[0]);
   expect(await screen.findByRole('checkbox')).toBeInTheDocument();
   expect(screen.queryByText(/External answers are temporarily unavailable/i)).not.toBeInTheDocument();
+});
+
+test('provider configuration is not reported as live-verified readiness', async () => {
+  const api = {
+    get: jest.fn(async (path) => {
+      if (path === '/chat/status') return {
+        can_send: true,
+        generation_available: true,
+        generation_reason_code: 'configured_unverified',
+        generation_status_message: 'External answer generation is configured; availability is confirmed only when a request succeeds.',
+        external_processing_consent_required: true,
+      };
+      if (path === '/chat/conversations') return { conversations: [] };
+      return {};
+    }),
+  };
+  render(<AIAssistantPage api={api} currentUser={{ id: 'synthetic-user', organization_id: 'synthetic-org', role: 'admin' }} />);
+  expect(await screen.findByText('Configured')).toBeInTheDocument();
+  expect(screen.queryByText('Ready')).not.toBeInTheDocument();
 });
 
 test('conversation history is searchable and does not label unloaded saved conversations as empty', async () => {
@@ -63,6 +82,54 @@ test('New Chat reuses the current empty local conversation instead of creating d
   fireEvent.click(await screen.findByRole('button', { name: 'New Chat' }));
   fireEvent.click(screen.getByRole('button', { name: 'New Chat' }));
   expect(screen.getAllByText('New conversation')).toHaveLength(1);
+});
+
+test('full-page assistant places workflow and automation controls in a collapsible side panel', async () => {
+  const api = {
+    get: jest.fn(async (path) => {
+      if (path === '/chat/status') return { generation_available: false, generation_status_message: 'External answers are disabled; local records remain available.' };
+      if (path === '/chat/conversations') return { conversations: [] };
+      if (path === '/agent/executions?limit=8') return { executions: [], approvals: [] };
+      return {};
+    }),
+  };
+  render(<AIAssistantPage api={api} currentUser={{ id: 'synthetic-user', organization_id: 'org-1', role: 'admin' }} />);
+  const sidebar = await screen.findByLabelText('Assistant activity and automation');
+  expect(sidebar).toBeVisible();
+  expect(within(sidebar).getByText('Action approvals and recent activity')).toBeInTheDocument();
+  expect(within(sidebar).getByText('Automation controls and recent runs')).toBeInTheDocument();
+  fireEvent.click(screen.getByRole('button', { name: 'Hide activity' }));
+  expect(sidebar).not.toBeVisible();
+  fireEvent.click(screen.getByRole('button', { name: 'Show activity' }));
+  expect(sidebar).toBeVisible();
+});
+
+test('activity drawer starts collapsed on narrow screens so it does not cover the conversation', async () => {
+  const originalMatchMedia = window.matchMedia;
+  window.matchMedia = jest.fn().mockImplementation((query) => ({
+    matches: query === '(max-width: 760px)' || query === '(max-width: 640px)',
+    media: query,
+    addListener: jest.fn(),
+    removeListener: jest.fn(),
+    addEventListener: jest.fn(),
+    removeEventListener: jest.fn(),
+    dispatchEvent: jest.fn(),
+  }));
+  try {
+    render(<AIAssistantPage api={{ get: jest.fn(async (path) => (
+      path === '/chat/status' ? { generation_available: false } : { conversations: [] }
+    )) }} currentUser={{ id: 'mobile-user', role: 'admin' }} />);
+    await screen.findByRole('button', { name: 'New Chat' });
+    const sidebar = screen.getByLabelText('Assistant activity and automation');
+    expect(sidebar).not.toBeVisible();
+    expect(screen.getByRole('button', { name: 'Show activity' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Show chats' })).toBeInTheDocument();
+    expect(screen.getByLabelText('Conversation history')).not.toBeVisible();
+    expect(screen.getByRole('region', { name: 'Assistant conversation' })).toBeVisible();
+  } finally {
+    if (originalMatchMedia) window.matchMedia = originalMatchMedia;
+    else delete window.matchMedia;
+  }
 });
 
 test('assistant supports persistent rename and confirmed permanent conversation deletion', async () => {

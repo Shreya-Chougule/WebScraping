@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import AssistantConversation from '../components/AssistantConversation';
+import AgentWorkflowPanel from '../components/AgentWorkflowPanel';
+import AgentAutomationPanel from '../components/AgentAutomationPanel';
 import { friendlyConversationError } from '../components/assistantErrors';
 import { mergeConversationMessages } from '../components/conversationHistory';
 
@@ -18,7 +20,15 @@ export default function AIAssistantPage({ api, demoMode = false, currentUser }) 
   const [activeId, setActiveId] = useState('');
   const [historyError, setHistoryError] = useState('');
   const [historySearch, setHistorySearch] = useState('');
-  const [historyCollapsed, setHistoryCollapsed] = useState(false);
+  const [historyCollapsed, setHistoryCollapsed] = useState(() => (
+    typeof window.matchMedia === 'function'
+      && window.matchMedia('(max-width: 640px)').matches
+  ));
+  const [activityCollapsed, setActivityCollapsed] = useState(() => (
+    typeof window.matchMedia === 'function'
+      && window.matchMedia('(max-width: 760px)').matches
+  ));
+  const [agentRefreshToken, setAgentRefreshToken] = useState(0);
   const [fullScreen, setFullScreen] = useState(false);
   const activeConversation = conversations.find((conversation) => conversation.id === activeId) || conversations[0];
   const [historyLoading, setHistoryLoading] = useState(true);
@@ -191,11 +201,12 @@ export default function AIAssistantPage({ api, demoMode = false, currentUser }) 
   };
 
   return (
-    <section className={`assistant-page${historyCollapsed ? ' assistant-page--history-collapsed' : ''}${fullScreen ? ' assistant-page--fullscreen' : ''}`} aria-label="AI Assistant">
+    <section className={`assistant-page${historyCollapsed ? ' assistant-page--history-collapsed' : ''}${activityCollapsed ? ' assistant-page--activity-collapsed' : ''}${fullScreen ? ' assistant-page--fullscreen' : ''}`} aria-label="AI Assistant">
       <div className="assistant-page-intro">
-        <div><h2>AI Assistant</h2><p>Ask in your own words about approved company knowledge and information available to you.</p></div>
+          <div><h2>AI Assistant</h2><p>{providerStatus?.generation_status_message || 'Ask in your own words about approved company knowledge and information available to you.'}</p></div>
         <div className="assistant-page-actions">
           <button type="button" className="secondary-btn assistant-toolbar-btn" onClick={() => setHistoryCollapsed((value) => !value)} aria-expanded={!historyCollapsed} aria-controls="assistant-conversation-sidebar">{historyCollapsed ? 'Show chats' : 'Hide chats'}</button>
+          {!demoMode && <button type="button" className="secondary-btn assistant-toolbar-btn" onClick={() => setActivityCollapsed((value) => !value)} aria-expanded={!activityCollapsed} aria-controls="assistant-activity-sidebar">{activityCollapsed ? 'Show activity' : 'Hide activity'}</button>}
           <button type="button" className="secondary-btn assistant-toolbar-btn" onClick={() => setFullScreen((value) => !value)} aria-pressed={fullScreen}>{fullScreen ? 'Exit full screen' : 'Expand'}</button>
           <button type="button" className="primary-btn" onClick={createConversation} disabled={readOnly}>New Chat</button>
         </div>
@@ -235,9 +246,20 @@ export default function AIAssistantPage({ api, demoMode = false, currentUser }) 
           {!historyLoading && conversations.length > 0 && history.length === 0 && <p className="muted-text" role="status">No conversations match that search.</p>}
         </aside>
         <section className="assistant-chat-panel" aria-label="Assistant conversation">
-          <div className="assistant-panel-header"><div><strong>ScrapeScout Assistant</strong><span>{demoMode ? 'Local demo · synthetic data' : readOnly ? 'Your saved conversations are available to review.' : providerStatus?.generation_available ? 'Your records stay private. External answers are optional.' : providerStatus?.status_unavailable ? 'I can’t check response availability right now; I’ll explain if a service is unavailable.' : 'You can still ask about approved company information.'}</span></div><span className="assistant-status-dot">{demoMode ? 'Demo' : providerStatus?.generation_available ? 'Ready' : providerStatus ? 'Limited' : 'Checking'}</span></div>
-          {activeConversation ? <AssistantConversation key={activeConversation.id} sessionKey={activeConversation.id} consentScope={currentUser?.organization_id && currentUser?.id ? `${currentUser.organization_id}:${currentUser.id}` : ''} initialMessages={activeConversation.messages} onMessagesChange={updateActiveMessages} api={api} demoMode={demoMode} readOnly={readOnly} role={currentUser?.role || 'viewer'} providerAvailable={Boolean(providerStatus?.generation_available)} externalProcessingConsentRequired={Boolean(providerStatus?.external_processing_consent_required)} initialConversationId={activeConversation.serverId} onConversationId={(serverId) => setConversations((current) => current.map((conversation) => conversation.id === activeId ? { ...conversation, serverId } : conversation))} /> : <div className="assistant-empty-state"><h3>{readOnly ? 'Conversation history' : 'Start a conversation'}</h3><p>Your chat history is private to your authenticated account.</p>{!readOnly && <button type="button" className="primary-btn" onClick={createConversation}>New chat</button>}</div>}
+          <div className="assistant-panel-header"><div><strong>ScrapeScout Assistant</strong><span>{demoMode ? 'Local demo · synthetic data' : readOnly ? 'Your saved conversations are available to review.' : providerStatus?.generation_available ? 'Your records stay private. External answers are optional.' : providerStatus?.status_unavailable ? 'I can’t check response availability right now; I’ll explain if a service is unavailable.' : 'You can still ask about approved company information.'}</span></div><span className="assistant-status-dot">{demoMode ? 'Demo' : providerStatus?.generation_available ? (providerStatus.generation_reason_code === 'configured_unverified' ? 'Configured' : 'Ready') : providerStatus ? 'Limited' : 'Checking'}</span></div>
+          {activeConversation ? <AssistantConversation key={activeConversation.id} showActivityPanels={false} onAgentActivity={() => setAgentRefreshToken((value) => value + 1)} sessionKey={activeConversation.id} consentScope={currentUser?.organization_id && currentUser?.id ? `${currentUser.organization_id}:${currentUser.id}` : ''} initialMessages={activeConversation.messages} onMessagesChange={updateActiveMessages} api={api} demoMode={demoMode} readOnly={readOnly} role={currentUser?.role || 'viewer'} providerAvailable={Boolean(providerStatus?.generation_available)} externalProcessingConsentRequired={Boolean(providerStatus?.external_processing_consent_required)} initialConversationId={activeConversation.serverId} onConversationId={(serverId) => setConversations((current) => current.map((conversation) => conversation.id === activeId ? { ...conversation, serverId } : conversation))} /> : <div className="assistant-empty-state"><h3>{readOnly ? 'Conversation history' : 'Start a conversation'}</h3><p>Your chat history is private to your authenticated account.</p>{!readOnly && <button type="button" className="primary-btn" onClick={createConversation}>New chat</button>}</div>}
         </section>
+        {!demoMode && <aside id="assistant-activity-sidebar" className="assistant-activity-sidebar" aria-label="Assistant activity and automation" hidden={activityCollapsed}>
+          <div className="assistant-activity-sidebar-heading"><h3>Activity &amp; automation</h3><button type="button" className="secondary-btn" aria-label="Hide activity panel" title="Hide activity panel" onClick={() => setActivityCollapsed(true)}>›</button></div>
+          <details className="assistant-automation-details" open>
+            <summary>Action approvals and recent activity</summary>
+            <AgentWorkflowPanel api={api} role={currentUser?.role || 'viewer'} refreshToken={agentRefreshToken} />
+          </details>
+          <details className="assistant-automation-details">
+            <summary>Automation controls and recent runs</summary>
+            <AgentAutomationPanel api={api} role={currentUser?.role || 'viewer'} refreshToken={agentRefreshToken} compact />
+          </details>
+        </aside>}
       </div>
     </section>
   );

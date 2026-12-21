@@ -166,11 +166,35 @@ def test_gemini_function_call_planning_enforces_consent_and_dlp_before_network()
     session.post.assert_not_called()
 
 
-def test_external_processing_is_denied_by_default():
+def test_prompt_only_provider_requires_consent_and_never_forwards_private_context():
     session = Mock()
+    session.post.return_value = _response()
     provider = _provider(session, allow_external_data=False)
+    assert provider.is_available is True
+    with pytest.raises(GeminiProviderError, match="consent"):
+        provider.generate(_context(external_processing_consent=False))
+    session.post.assert_not_called()
+    result = provider.generate(_context())
+    assert result.answer.startswith("The synthetic")
+    assert result.application_source_ids == []
+    payload = session.post.call_args.kwargs["json"]
+    serialized = payload["contents"][0]["parts"][0]["text"]
+    assert '"public_opportunity_metadata":[]' in serialized
+    assert '"conversation_history":[]' in serialized
+    assert '"approved_knowledge_sources":[]' in serialized
+    assert "Synthetic React application" not in serialized
+    assert "synthetic history" not in serialized
+    assert "Approved synthetic knowledge." not in serialized
+    assert "org-opportunity-1" not in serialized
+    assert "Which synthetic opportunity uses React?" in serialized
+    assert session.post.call_count == 1
+
+
+def test_user_prompt_class_not_allowlisted_blocks_generation_before_network():
+    session = Mock()
+    provider = _provider(session, allow_external_data=False, allowed_external_data_classes=set())
     assert provider.is_available is False
-    with pytest.raises(GeminiProviderError, match="not approved"):
+    with pytest.raises(GeminiProviderError, match="not authorized"):
         provider.generate(_context())
     session.post.assert_not_called()
 
@@ -292,12 +316,33 @@ def test_gemini_provider_rate_limit_is_per_requester_and_sanitized():
     assert session.post.call_count == 2
 
 
-def test_provider_factory_fails_closed_without_key_or_data_processing_opt_in():
-    assert isinstance(provider_from_environment({"LLM_PROVIDER": "gemini"}), UnavailableProvider)
-    assert isinstance(provider_from_environment({
+def test_provider_factory_allows_explicit_prompt_class_without_application_context_forwarding():
+    missing = provider_from_environment({"LLM_PROVIDER": "gemini"})
+    assert isinstance(missing, UnavailableProvider)
+    assert missing.reason_code == "missing_api_key"
+    prompt_only = provider_from_environment({
         "LLM_PROVIDER": "gemini", "GEMINI_API_KEY": "placeholder",
         "LLM_ALLOW_EXTERNAL_DATA": "false",
-    }), UnavailableProvider)
+        "LLM_MODEL": "gemini-3.5-flash-lite",
+        "LLM_EXTERNAL_ALLOWED_DATA_CLASSES": "user_prompt",
+    })
+    assert isinstance(prompt_only, GeminiGenerateContentProvider)
+    assert prompt_only.is_available
+    assert prompt_only.allow_external_data is False
+    blocked = provider_from_environment({
+        "LLM_PROVIDER": "gemini", "GEMINI_API_KEY": "placeholder",
+        "LLM_ALLOW_EXTERNAL_DATA": "false",
+        "LLM_EXTERNAL_ALLOWED_DATA_CLASSES": "public_opportunity_metadata",
+    })
+    assert isinstance(blocked, UnavailableProvider)
+    assert blocked.reason_code == "user_prompt_not_allowed"
+    invalid_model = provider_from_environment({
+        "LLM_PROVIDER": "gemini", "GEMINI_API_KEY": "placeholder",
+        "LLM_ALLOW_EXTERNAL_DATA": "true", "LLM_MODEL": "https://invalid.example/model",
+        "LLM_EXTERNAL_ALLOWED_DATA_CLASSES": "user_prompt",
+    })
+    assert isinstance(invalid_model, UnavailableProvider)
+    assert invalid_model.reason_code == "invalid_model_id"
     provider = provider_from_environment({
         "LLM_PROVIDER": "gemini", "GEMINI_API_KEY": "placeholder",
         "LLM_ALLOW_EXTERNAL_DATA": "true", "LLM_MODEL": "gemini-3.5-flash-lite",
@@ -305,6 +350,16 @@ def test_provider_factory_fails_closed_without_key_or_data_processing_opt_in():
     })
     assert isinstance(provider, GeminiGenerateContentProvider)
     assert provider.is_available
+
+
+def test_model_not_found_error_has_a_sanitized_diagnostic_code():
+    session = Mock()
+    session.post.return_value = _response(code=404)
+    provider = _provider(session, retries=0)
+    with pytest.raises(GeminiProviderError) as caught:
+        provider.generate(_context())
+    assert caught.value.code == "model_unavailable"
+    assert "api_key" not in str(caught.value).casefold()
 
 
 def test_runtime_provider_is_cached_so_process_rate_limit_survives_requests(monkeypatch):

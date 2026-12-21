@@ -1444,6 +1444,112 @@ input[type='radio'] {
   }
 }
 
+/* Assistant stabilization: bounded three-column workspace with the message
+   list as the only scrolling conversation region. */
+.assistant-page {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+}
+.assistant-page-intro { flex: 0 0 auto; }
+.assistant-workspace {
+  position: relative;
+  display: grid;
+  flex: 1 1 auto;
+  grid-template-columns: minmax(180px, 220px) minmax(0, 1fr) minmax(250px, 310px);
+  gap: 12px;
+  width: 100%;
+  height: 0;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+.assistant-history, .assistant-chat-panel, .assistant-activity-sidebar { min-height: 0; min-width: 0; }
+.assistant-history { overflow-y: auto; overscroll-behavior: contain; }
+.assistant-history ul { overflow-y: auto; }
+.assistant-chat-panel { min-height: 0; height: 100%; }
+.assistant-page .assistant-panel-header { display: none; }
+.assistant-activity-sidebar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow: auto;
+  padding: 11px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-panel);
+  background: var(--bg-surface);
+  overscroll-behavior: contain;
+}
+.assistant-activity-sidebar[hidden] { display: none; }
+.assistant-activity-sidebar-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.assistant-activity-sidebar-heading h3 { margin: 0; font-size: .9rem; }
+.assistant-activity-sidebar-heading button { width: 34px; min-height: 34px; padding: 4px; }
+.assistant-activity-sidebar .assistant-automation-details { flex: 0 0 auto; margin: 0; }
+.assistant-activity-sidebar .assistant-automation-details > summary { min-height: 42px; }
+.assistant-activity-sidebar .agent-workflow-panel { max-height: min(38vh, 360px); margin: 8px 0; }
+.assistant-page--history-collapsed:not(.assistant-page--activity-collapsed) .assistant-workspace { grid-template-columns: minmax(0, 1fr) minmax(250px, 310px); }
+.assistant-page--activity-collapsed:not(.assistant-page--history-collapsed) .assistant-workspace { grid-template-columns: minmax(180px, 220px) minmax(0, 1fr); }
+.assistant-page--history-collapsed.assistant-page--activity-collapsed .assistant-workspace { grid-template-columns: minmax(0, 1fr); }
+.assistant-message-heading { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.assistant-message-heading .assistant-message-label { margin: 0; }
+.assistant-copy-message { flex: 0 0 auto; min-height: 28px; padding: 3px 8px; border: 1px solid var(--border-subtle); border-radius: 7px; color: var(--text-secondary); background: var(--bg-surface); font-size: .7rem; cursor: pointer; }
+.assistant-copy-message:hover { color: var(--text-primary); border-color: var(--accent-primary); }
+.assistant-scroll-latest { position: sticky; bottom: 8px; z-index: 2; display: block; min-height: 36px; margin: 4px auto 0; padding: 6px 12px; border: 1px solid var(--accent-primary); border-radius: 999px; color: var(--text-primary); background: var(--bg-surface); box-shadow: var(--shadow-md); cursor: pointer; }
+.chatbot-panel.expanded { position: fixed; inset: 12px; z-index: 1300; width: auto; height: auto; min-width: 0; min-height: 0; max-width: none; max-height: none; border-radius: var(--radius-panel); }
+.chatbot-panel.expanded .assistant-message-list { padding: clamp(14px, 2vw, 24px); }
+.chatbot-panel.expanded .assistant-message { max-width: min(82%, 900px); }
+
+.assistant-page--fullscreen {
+  position: fixed;
+  inset: 0;
+  z-index: 1300;
+  width: 100vw;
+  height: 100dvh;
+  padding: clamp(10px, 1.5vw, 22px);
+  overflow: hidden;
+}
+.assistant-page--fullscreen .assistant-page-intro { margin-bottom: 10px; }
+.assistant-page--fullscreen .assistant-workspace { flex: 1 1 auto; height: 0; min-height: 0; }
+.assistant-page--fullscreen .assistant-history { max-height: none; }
+.assistant-page--fullscreen .assistant-chat-panel { height: 100%; }
+
+@media (max-width: 980px) {
+  .assistant-workspace { grid-template-columns: minmax(160px, 200px) minmax(0, 1fr); }
+  .assistant-activity-sidebar {
+    position: absolute;
+    inset: 0 0 0 auto;
+    z-index: 12;
+    width: min(360px, calc(100% - 12px));
+    box-shadow: var(--shadow-lg);
+  }
+  .assistant-page--history-collapsed .assistant-workspace,
+  .assistant-page--activity-collapsed .assistant-workspace { grid-template-columns: minmax(0, 1fr); }
+  .assistant-page--history-collapsed .assistant-history { display: none; }
+}
+@media (max-width: 640px) {
+  .assistant-page { padding: 0; }
+  .assistant-page-intro { align-items: center; gap: 8px; margin-bottom: 7px; }
+  .assistant-page-intro > div:first-child p { max-width: 54vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .assistant-page-actions { width: auto; gap: 4px; }
+  .assistant-page-actions .assistant-toolbar-btn, .assistant-page-actions > .primary-btn { min-height: 34px; padding: 5px 7px; font-size: .68rem; }
+  .assistant-workspace { grid-template-columns: minmax(0, 1fr); gap: 6px; }
+  .assistant-history { max-height: 112px; padding: 7px; }
+  .assistant-history ul { max-height: 70px; }
+  .assistant-page--history-collapsed .assistant-workspace { grid-template-columns: minmax(0, 1fr); }
+  .assistant-chat-panel { min-height: 0; }
+  .assistant-message { max-width: 96%; }
+  .assistant-message-list { padding: 10px; }
+  .assistant-composer { padding: 8px; }
+  .assistant-page--fullscreen { padding: 8px; }
+  .assistant-page--fullscreen .assistant-page-intro { flex-direction: row; }
+  .assistant-activity-sidebar { width: min(340px, calc(100% - 8px)); }
+  .chatbot-panel.expanded { inset: 0; border-radius: 0; }
+}
+
 .notif-container {
   position: relative;
 }
@@ -3036,4 +3142,54 @@ textarea { line-height: 1.5; }
   .automation-job-card .schedule-card-actions button { flex: 1 1 auto; }
   .automation-run-copy { grid-template-columns: minmax(0, 1fr); }
   .automation-run-status { justify-self: start; }
+}
+/* Final assistant layout overrides: bounded scroll areas and a collapsible activity drawer. */
+.assistant-page { display:flex; flex:1 1 auto; flex-direction:column; width:100%; height:100%; min-width:0; min-height:0; }
+.assistant-page-intro { flex:0 0 auto; }
+.assistant-workspace { position:relative; display:grid; flex:1 1 auto; grid-template-columns:minmax(180px,220px) minmax(0,1fr) minmax(250px,310px); gap:12px; width:100%; height:0; min-width:0; min-height:0; overflow:hidden; }
+.assistant-history, .assistant-chat-panel, .assistant-activity-sidebar { min-width:0; min-height:0; }
+.assistant-history { overflow:auto; overscroll-behavior:contain; }
+.assistant-chat-panel { height:100%; min-height:0; }
+.assistant-page .assistant-panel-header { display:none; }
+.assistant-activity-sidebar { display:flex; flex-direction:column; gap:8px; overflow:auto; padding:11px; border:1px solid var(--border-subtle); border-radius:var(--radius-panel); background:var(--bg-surface); overscroll-behavior:contain; }
+.assistant-activity-sidebar[hidden] { display:none; }
+.assistant-activity-sidebar-heading { display:flex; align-items:center; justify-content:space-between; gap:8px; }
+.assistant-activity-sidebar-heading h3 { margin:0; font-size:.9rem; }
+.assistant-activity-sidebar .assistant-automation-details { flex:0 0 auto; margin:0; }
+.assistant-activity-sidebar .assistant-automation-details > summary { min-height:42px; }
+.assistant-activity-sidebar .agent-workflow-panel { max-height:min(38vh,360px); margin:8px 0; }
+.assistant-page--history-collapsed:not(.assistant-page--activity-collapsed) .assistant-workspace { grid-template-columns:minmax(0,1fr) minmax(250px,310px); }
+.assistant-page--activity-collapsed:not(.assistant-page--history-collapsed) .assistant-workspace { grid-template-columns:minmax(180px,220px) minmax(0,1fr); }
+.assistant-page--history-collapsed.assistant-page--activity-collapsed .assistant-workspace { grid-template-columns:minmax(0,1fr); }
+.assistant-message-heading { display:flex; align-items:center; justify-content:space-between; gap:10px; }
+.assistant-message-heading .assistant-message-label { margin:0; }
+.assistant-copy-message { min-height:28px; padding:3px 8px; border:1px solid var(--border-subtle); border-radius:7px; color:var(--text-secondary); background:var(--bg-surface); font-size:.7rem; cursor:pointer; }
+.assistant-scroll-latest { position:sticky; bottom:8px; z-index:2; display:block; min-height:36px; margin:4px auto 0; padding:6px 12px; border:1px solid var(--accent-primary); border-radius:999px; color:var(--text-primary); background:var(--bg-surface); box-shadow:var(--shadow-md); cursor:pointer; }
+.chatbot-panel.expanded { position:fixed; inset:12px; z-index:1300; width:auto; height:auto; min-width:0; min-height:0; max-width:none; max-height:none; border-radius:var(--radius-panel); }
+.assistant-page--fullscreen { position:fixed; inset:0; z-index:1300; width:100vw; height:100dvh; padding:clamp(10px,1.5vw,22px); overflow:hidden; background:var(--bg-app); }
+.assistant-page--fullscreen .assistant-page-intro { margin-bottom:10px; }
+.assistant-page--fullscreen .assistant-workspace { flex:1 1 auto; height:0; min-height:0; }
+.assistant-page--fullscreen .assistant-history, .assistant-page--fullscreen .assistant-chat-panel { height:100%; min-height:0; }
+@media (max-width:980px) {
+  .assistant-workspace { grid-template-columns:minmax(160px,200px) minmax(0,1fr); }
+  .assistant-activity-sidebar { position:absolute; inset:0 0 0 auto; z-index:12; width:min(360px,calc(100% - 12px)); box-shadow:var(--shadow-lg); }
+  .assistant-page--history-collapsed .assistant-workspace, .assistant-page--activity-collapsed .assistant-workspace { grid-template-columns:minmax(0,1fr); }
+  .assistant-page--history-collapsed .assistant-history { display:none; }
+  .app-shell:has(.assistant-page) .assistant-workspace { grid-template-rows:minmax(0,1fr); }
+}
+@media (max-width:640px) {
+  .assistant-workspace { grid-template-columns:minmax(0,1fr); gap:6px; }
+  /* The narrow-screen history drawer is hidden by default. Do not retain the
+     tablet's two-row template in that state, or the chat only fills row two. */
+  .app-shell:has(.assistant-page) .assistant-workspace { grid-template-columns:minmax(0,1fr); grid-template-rows:minmax(0,1fr); }
+  .app-shell:has(.assistant-page) .assistant-page:not(.assistant-page--history-collapsed) .assistant-workspace { grid-template-rows:auto minmax(0,1fr); }
+  .assistant-history { max-height:112px; padding:7px; }
+  .assistant-history ul { max-height:70px; }
+  .assistant-chat-panel { min-height:0; }
+  .assistant-message { max-width:96%; }
+  .assistant-message-list { padding:10px; }
+  .assistant-composer { padding:8px; }
+  .assistant-page--fullscreen { padding:8px; }
+  .assistant-activity-sidebar { width:min(340px,calc(100% - 8px)); }
+  .chatbot-panel.expanded { inset:0; border-radius:0; }
 }

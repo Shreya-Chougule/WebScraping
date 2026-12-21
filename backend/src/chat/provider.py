@@ -40,8 +40,8 @@ NO_KNOWLEDGE_RESPONSE = (
 )
 
 PROVIDER_UNAVAILABLE_RESPONSE = (
-    "AI response generation is not currently available. "
-    "Please contact a team member directly."
+    "External AI answers are unavailable right now. I can still look up authorized ScrapeScout records and approved company knowledge. "
+    "For a general answer, an administrator can check the Assistant status and provider configuration."
 )
 
 EXTERNAL_PROMPT_RESTRICTION_RESPONSE = (
@@ -227,7 +227,11 @@ class LocalTestProvider:
 class UnavailableProvider:
     """Stand-in when no production provider is configured."""
 
-    is_available: bool = False
+    def __init__(self, reason_code: str = "provider_not_selected") -> None:
+        self.is_available = False
+        # Stable, non-secret diagnostics are safe to expose to authenticated
+        # users and never include environment values or provider payloads.
+        self.reason_code = str(reason_code)[:64]
 
     def generate(self, context: GenerationContext) -> GenerationResult:
         return GenerationResult(
@@ -307,15 +311,12 @@ class GeminiGenerateContentProvider:
         return bool(
             self._api_key
             and self.model
-            and self.allow_external_data
             and "user_prompt" in self.allowed_external_data_classes
         )
 
     def generate(self, context: GenerationContext) -> GenerationResult:
         if not self._api_key or not self.model:
             raise GeminiProviderError("LLM provider is not configured.")
-        if not self.allow_external_data:
-            raise GeminiProviderError("External processing of assistant content is not approved.")
         if not context.external_processing_consent:
             raise GeminiProviderError("Per-message external processing consent is required.")
         if "user_prompt" not in self.allowed_external_data_classes:
@@ -353,8 +354,6 @@ class GeminiGenerateContentProvider:
         """
         if not self._api_key or not self.model:
             raise GeminiProviderError("LLM provider is not configured.")
-        if not self.allow_external_data:
-            raise GeminiProviderError("External processing of assistant content is not approved.")
         if not external_processing_consent:
             raise GeminiProviderError("Per-message external processing consent is required.")
         if "user_prompt" not in self.allowed_external_data_classes:
@@ -515,6 +514,8 @@ class GeminiGenerateContentProvider:
                     continue
                 raise GeminiProviderError("LLM provider returned a server error.")
             if code < 200 or code >= 300:
+                if code == 404:
+                    raise GeminiProviderError("The configured model is unavailable.", code="model_unavailable")
                 raise GeminiProviderError("LLM provider rejected the request.")
             break
         try:
@@ -538,7 +539,10 @@ class GeminiGenerateContentProvider:
         if not external_prompt_is_eligible(context.user_message):
             raise GeminiProviderError("The message is restricted from external processing.")
         records = []
-        if "public_opportunity_metadata" in self.allowed_external_data_classes:
+        if (
+            self.allow_external_data
+            and "public_opportunity_metadata" in self.allowed_external_data_classes
+        ):
             for row in context.application_data_records:
                 if row.get("external_data_class") != "public_opportunity_metadata":
                     continue
@@ -620,7 +624,10 @@ class GeminiGenerateContentProvider:
         return []
 
     def _approved_application_ids(self, context: GenerationContext) -> list[str]:
-        if "public_opportunity_metadata" not in self.allowed_external_data_classes:
+        if (
+            not self.allow_external_data
+            or "public_opportunity_metadata" not in self.allowed_external_data_classes
+        ):
             return []
         return [
             str(row["id"]) for row in context.application_data_records
@@ -636,32 +643,39 @@ def _retry_delay(response) -> float:
 
 
 def provider_from_environment(environ=None) -> AnswerGenerationProvider:
-    """Build an explicitly configured provider, otherwise fail closed."""
+    """Build an explicitly configured provider, otherwise fail closed.
+
+    LLM_ALLOW_EXTERNAL_DATA authorizes eligible public application context, not
+    the current user prompt. Prompt forwarding still requires the explicit
+    user_prompt class and request consent. This permits the approved prompt-only
+    policy while keeping company and client records local.
+    """
     values = os.environ if environ is None else environ
     selected = str(values.get("LLM_PROVIDER", "")).strip().lower()
     if not selected:
-        return UnavailableProvider()
+        return UnavailableProvider("provider_not_selected")
     if selected != "gemini":
         logging.getLogger("scrapescout.chat.provider").warning(
             "Unsupported LLM provider selection; generation remains unavailable."
         )
-        return UnavailableProvider()
+        return UnavailableProvider("unsupported_provider")
     key = str(values.get("GEMINI_API_KEY", "")).strip()
     if not key:
-        return UnavailableProvider()
+        return UnavailableProvider("missing_api_key")
     allow_external_data = str(values.get("LLM_ALLOW_EXTERNAL_DATA", "false")).strip().lower() in {"1", "true", "yes", "on"}
-    if not allow_external_data:
-        return UnavailableProvider()
     allowed_data_classes = {
         item.strip() for item in str(values.get("LLM_EXTERNAL_ALLOWED_DATA_CLASSES", "")).split(",")
         if item.strip()
     }
     if "user_prompt" not in allowed_data_classes:
-        return UnavailableProvider()
+        return UnavailableProvider("user_prompt_not_allowed")
+    model = str(values.get("LLM_MODEL", GeminiGenerateContentProvider.DEFAULT_MODEL)).strip()
+    if not re.fullmatch(r"gemini-[A-Za-z0-9._-]{1,100}", model):
+        return UnavailableProvider("invalid_model_id")
     try:
         return GeminiGenerateContentProvider(
             key,
-            str(values.get("LLM_MODEL", GeminiGenerateContentProvider.DEFAULT_MODEL)),
+            model,
             timeout=float(values.get("LLM_TIMEOUT_SECONDS", "20")),
             retries=int(values.get("LLM_MAX_RETRIES", "1")),
             max_context_chars=int(values.get("LLM_MAX_CONTEXT_CHARS", str(GeminiGenerateContentProvider.MAX_CONTEXT_CHARS))),
@@ -671,7 +685,7 @@ def provider_from_environment(environ=None) -> AnswerGenerationProvider:
             max_requests_per_minute=int(values.get("LLM_MAX_REQUESTS_PER_MINUTE", "10")),
         )
     except (TypeError, ValueError):
-        return UnavailableProvider()
+        return UnavailableProvider("invalid_provider_configuration")
 
 
 def _strip_embedded_instructions(text: str) -> str:

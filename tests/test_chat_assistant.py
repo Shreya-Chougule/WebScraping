@@ -1287,6 +1287,19 @@ def test_chat_service_provider_unavailable_returns_explicit_message():
     InMemoryChatRepository.reset_for_tests(ORG_A)
 
 
+@pytest.mark.parametrize("prompt", ["hi", "hello", "thanks", "what can you do?", "help me", "hii how r u"])
+def test_lightweight_conversation_uses_local_fallback_without_external_consent(prompt):
+    InMemoryChatRepository.reset_for_tests(ORG_A)
+    service = _make_service(ORG_A, provider=UnavailableProvider())
+    response = service.send_message(
+        organization_id=ORG_A, user_id=USER_A, message_text=prompt, role="employee",
+    )
+    assert response.generation_status == "local_only"
+    assert "unavailable" not in response.message.content.casefold()
+    assert response.message.content
+    InMemoryChatRepository.reset_for_tests(ORG_A)
+
+
 def test_persistent_integrated_chat_answers_authorized_app_records_locally_without_consent():
     InMemoryChatRepository.reset_for_tests(ORG_A)
     user = _user(ORG_A, USER_A, role="admin")

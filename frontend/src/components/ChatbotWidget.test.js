@@ -97,3 +97,17 @@ test('floating assistant is removed while the full-page assistant is open', () =
   const { container } = render(<ChatbotWidget api={{ get: jest.fn() }} hideWhenFullPage />);
   expect(container).toBeEmptyDOMElement();
 });
+
+test('floating assistant exposes separate expand, minimize, restore, and close controls', () => {
+  render(<ChatbotWidget api={{ get: jest.fn(async () => ({ conversations: [] })) }} demoMode />);
+  fireEvent.click(screen.getByRole('button', { name: 'Open AI Assistant chat' }));
+  const panel = screen.getByRole('region', { name: 'ScrapeScout chatbot' });
+  fireEvent.click(screen.getByRole('button', { name: 'Expand chat' }));
+  expect(panel).toHaveClass('expanded');
+  fireEvent.click(screen.getByRole('button', { name: 'Restore chat size' }));
+  expect(panel).not.toHaveClass('expanded');
+  fireEvent.click(screen.getByRole('button', { name: 'Minimize chat' }));
+  expect(panel).toHaveClass('minimized');
+  fireEvent.click(screen.getByRole('button', { name: 'Restore chat' }));
+  expect(panel).not.toHaveClass('minimized');
+});
