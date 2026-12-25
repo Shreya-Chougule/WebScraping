@@ -57,6 +57,8 @@ _VALIDATED_BUSINESS_ROUTES = {
     ("PATCH", re.compile(r"^/contacts/[^/]+$")),
     ("GET", re.compile(r"^/communications/conversations$")),
     ("GET", re.compile(r"^/communications/conversations/[^/]+$")),
+    ("GET", re.compile(r"^/communications/delivery-status$")),
+    ("POST", re.compile(r"^/communications/conversations/[^/]+/drafts/[^/]+/dispatch$")),
     ("POST", re.compile(r"^/communications/outreach/[^/]+$")),
     ("POST", re.compile(r"^/communications/conversations/[^/]+/(?:messages|replies)$")),
     ("GET", re.compile(r"^/templates(?:/[^/]+)?$")),
@@ -102,6 +104,8 @@ _VALIDATED_BUSINESS_ROUTES = {
     ("GET", re.compile(r"^/follow-ups/reminders$")),
     ("PATCH", re.compile(r"^/follow-ups/reminders/[^/]+/read$")),
     ("GET", re.compile(r"^/notifications$")),
+    ("GET", re.compile(r"^/notifications/email-preference$")),
+    ("PUT", re.compile(r"^/notifications/email-preference$")),
     ("PATCH", re.compile(r"^/notifications/[^/]+/read$")),
     ("POST", re.compile(r"^/notifications/read-all$")),
     ("GET", re.compile(r"^/projects/export$")),
@@ -210,6 +214,14 @@ class ProductionAuthMiddleware:
             or (request.method == "POST" and re.fullmatch(r"/platforms/associations/[^/]+/qualification/evaluate", path) is not None)
             or (request.method == "POST" and re.fullmatch(r"/platforms/associations/[^/]+/qualification/evidence", path) is not None)
         ) and os.getenv("QUALIFICATION_ATOMIC_RPC_ENABLED", "false").strip().lower() == "true"
+        platform_manual_qualification_approval = (
+            request.method == "POST"
+            and re.fullmatch(
+                r"/platforms/associations/[^/]+/qualification/manual-approve", path
+            ) is not None
+            and os.getenv("QUALIFICATION_ATOMIC_RPC_ENABLED", "false").strip().lower() == "true"
+            and os.getenv("MANUAL_QUALIFICATION_APPROVAL_ENABLED", "false").strip().lower() == "true"
+        )
         platform_outcome_ledger = (
             (request.method == "GET" and path == "/platforms/performance")
             or (request.method == "POST" and re.fullmatch(r"/platforms/[^/]+/outcomes", path) is not None)
@@ -221,7 +233,8 @@ class ProductionAuthMiddleware:
         ) and not (path.startswith("/platforms") and (platform_capability_read or platform_manual_ingest
                                                         or platform_private_intake or platform_qualification_read
                                                         or platform_qualification_history_read or platform_outcome_ledger
-                                                        or platform_qualification_write)) \
+                                                        or platform_qualification_write
+                                                        or platform_manual_qualification_approval)) \
                 and not platform_automated_discovery and not validated_business_route:
             response = JSONResponse(
                 status_code=503,
@@ -270,6 +283,9 @@ class ProductionAuthMiddleware:
                     )
                 admin_only = (
                     (path == "/users")
+                    or (method == "POST" and re.fullmatch(
+                        r"/communications/conversations/[^/]+/drafts/[^/]+/dispatch", path
+                    ) is not None)
                     or (path == "/teams/manage" and method == "GET")
                     or (path == "/teams/teams" and method == "POST")
                     or (method == "PUT" and re.fullmatch(r"/teams/teams/[^/]+/members/[^/]+", path) is not None)
@@ -298,6 +314,7 @@ class ProductionAuthMiddleware:
                     or (path == "/schedule-config" and method == "PUT")
                     or (method == "POST" and re.fullmatch(r"/platforms/associations/[^/]+/qualification/evaluate", path) is not None)
                     or (method == "POST" and re.fullmatch(r"/platforms/associations/[^/]+/qualification/evidence", path) is not None)
+                    or (method == "POST" and re.fullmatch(r"/platforms/associations/[^/]+/qualification/manual-approve", path) is not None)
                     or (method == "GET" and re.fullmatch(r"/platforms/associations/[^/]+/qualification/history", path) is not None)
                     or platform_automated_discovery
                     or (path == "/notifications" and method == "POST")
@@ -308,6 +325,7 @@ class ProductionAuthMiddleware:
                 viewer_read_only_exception = (
                     (method == "PATCH" and path.startswith("/notifications/") and path.endswith("/read"))
                     or (method == "POST" and path == "/notifications/read-all")
+                    or (method == "PUT" and path == "/notifications/email-preference")
                 )
                 if role == "viewer" and method not in {"GET", "HEAD", "OPTIONS"} and not viewer_read_only_exception:
                     raise HTTPException(status_code=403, detail="Viewer access is read-only.")

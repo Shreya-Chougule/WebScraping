@@ -9,6 +9,7 @@ function mockApi(overrides = {}) {
       if (path === '/knowledge/documents/doc-1/versions') return { versions: [{ id: 'version-1', approval_status: 'approved' }] };
       if (path === '/contacts') return { contacts: [{ id: 'contact-1', name: 'Synthetic Contact' }] };
       if (path === '/communications/conversations') return { conversations: [] };
+      if (path === '/communications/delivery-status') return { provider_configured: false, external_dispatch_enabled: false, reviewed_admin_send_available: false, message: 'Delivery disabled for tests.' };
       if (path === '/templates') return { templates: [] };
       if (path === '/follow-ups') return { follow_ups: [] };
       if (path === '/escalations') return { escalations: [] };
@@ -143,6 +144,79 @@ test('contact validation blocks empty creation and shows an API authorization er
   fireEvent.click(create);
   expect(await screen.findByText('Permission denied for this organization.')).toBeInTheDocument();
   expect(api.post).toHaveBeenCalledWith('/contacts', { project_id: 'demo-opportunity-1', name: 'Synthetic contact', email: undefined });
+});
+
+test('communications saves a selected email template as a draft without dispatching it', async () => {
+  const api = mockApi({
+    get: jest.fn(async (path) => {
+      if (path === '/contacts') return { contacts: [{ id: 'contact-1', project_id: 'project-1', name: 'Synthetic Client', email: 'client@example.test', is_verified: true, opted_out: false }] };
+      if (path === '/communications/conversations') return { conversations: [] };
+      if (path === '/templates') return { templates: [{ id: 'template-1', name: 'Introduction', template_type: 'introduction', channel: 'email', is_active: true, version: 2 }] };
+      if (path === '/communications/delivery-status') return { provider_configured: false, external_dispatch_enabled: false, reviewed_admin_send_available: false, message: 'Delivery disabled for tests.' };
+      if (path === '/projects/search?qualifying_status=approved&limit=100') return [{ id: 'project-1', title: 'Synthetic opportunity' }];
+      return {};
+    }),
+    post: jest.fn(async (path) => path.startsWith('/communications/outreach/') ? {
+      conversation: { id: 'conversation-1', channel: 'email' },
+      message: { id: 'draft-1', direction: 'outbound', channel: 'email', delivery_status: 'manual_pending', subject: 'Reviewed subject', body: 'Reviewed draft', sent_at: null },
+    } : {}),
+  });
+  render(<BusinessModulePage module="communications" api={api} currentUser={{ id: 'admin-1', role: 'admin' }} demoMode={false} />);
+  const project = await screen.findByLabelText('Approved organization opportunity');
+  await screen.findByRole('option', { name: 'Synthetic opportunity' });
+  fireEvent.change(project, { target: { value: 'project-1' } });
+  await waitFor(() => expect(project).toHaveValue('project-1'));
+  const contact = await screen.findByLabelText('Authorized project contact');
+  fireEvent.change(contact, { target: { value: 'contact-1' } });
+  await waitFor(() => expect(contact).toHaveValue('contact-1'));
+  fireEvent.change(screen.getByLabelText('Email template'), { target: { value: 'template-1' } });
+  fireEvent.change(screen.getByLabelText('Email subject'), { target: { value: 'Synthetic subject' } });
+  fireEvent.change(screen.getByLabelText('Email draft body'), { target: { value: 'Synthetic draft content' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Save email draft for review' }));
+  await waitFor(() => expect(api.post).toHaveBeenCalledWith('/communications/outreach/project-1', expect.objectContaining({
+    contact_id: 'contact-1', channel: 'email', template_id: 'template-1', subject: 'Synthetic subject',
+    body: 'Synthetic draft content', draft_only: true, mark_manual_sent: false,
+  })));
+  expect(await screen.findByText('Email draft saved. No message was sent.')).toBeInTheDocument();
+  expect(screen.getByRole('button', { name: 'Send reviewed email' })).toBeDisabled();
+  expect(api.post.mock.calls.some(([path]) => path.includes('/dispatch'))).toBe(false);
+});
+
+test('Admin dispatch requires enabled readiness and an explicit UI confirmation', async () => {
+  const confirm = jest.spyOn(window, 'confirm').mockReturnValue(true);
+  const api = mockApi({
+    get: jest.fn(async (path) => {
+      if (path === '/contacts') return { contacts: [{ id: 'contact-1', project_id: 'project-1', name: 'Synthetic Client', email: 'client@example.test', is_verified: true, opted_out: false }] };
+      if (path === '/communications/conversations') return { conversations: [] };
+      if (path === '/templates') return { templates: [] };
+      if (path === '/communications/delivery-status') return { provider_configured: true, external_dispatch_enabled: true, email_channel_permitted: true, reviewed_admin_send_available: true, message: 'Admin review sending is enabled.' };
+      if (path === '/projects/search?qualifying_status=approved&limit=100') return [{ id: 'project-1', title: 'Synthetic opportunity' }];
+      return {};
+    }),
+    post: jest.fn(async (path) => path.includes('/dispatch') ? { message: { delivery_status: 'sent' } } : {
+      conversation: { id: 'conversation-1', channel: 'email' },
+      message: { id: 'draft-2', direction: 'outbound', channel: 'email', delivery_status: 'manual_pending', subject: 'Synthetic subject', body: 'Reviewed draft', sent_at: null },
+    }),
+  });
+  render(<BusinessModulePage module="communications" api={api} currentUser={{ id: 'admin-1', role: 'admin' }} demoMode={false} />);
+  const project = await screen.findByLabelText('Approved organization opportunity');
+  await screen.findByRole('option', { name: 'Synthetic opportunity' });
+  fireEvent.change(project, { target: { value: 'project-1' } });
+  await waitFor(() => expect(project).toHaveValue('project-1'));
+  const contact = await screen.findByLabelText('Authorized project contact');
+  fireEvent.change(contact, { target: { value: 'contact-1' } });
+  await waitFor(() => expect(contact).toHaveValue('contact-1'));
+  fireEvent.change(screen.getByLabelText('Email draft body'), { target: { value: 'Reviewed draft' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Save email draft for review' }));
+  const send = await screen.findByRole('button', { name: 'Send reviewed email' });
+  expect(send).toBeEnabled();
+  fireEvent.click(send);
+  await waitFor(() => expect(api.post).toHaveBeenCalledWith('/communications/conversations/conversation-1/drafts/draft-2/dispatch', {
+    confirmed: true, idempotency_key: 'reviewed-email-draft-2',
+  }));
+  expect(confirm).toHaveBeenCalledWith(expect.stringContaining('client@example.test'));
+  expect(await screen.findByText('The provider accepted the email; inbox delivery is not confirmed.')).toBeInTheDocument();
+  confirm.mockRestore();
 });
 
 test('production proposal creation requires an explicit currency and uses the deal path identifier', async () => {

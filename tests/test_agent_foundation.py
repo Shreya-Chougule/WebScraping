@@ -91,10 +91,14 @@ def registry_for(retriever=None):
 
 def _natural_language_action_cases():
     cases = []
-    for verb in ("fetch", "discover", "find", "search for"):
+    for verb in ("fetch", "discover"):
         for subject in ("React projects", "AI automation opportunities", "new website projects",
                         "mobile app projects", "software development projects"):
             cases.append((f"{verb} {subject}", "discovery.run"))
+    for verb in ("find", "search for"):
+        for subject in ("React projects", "AI automation opportunities", "new website projects",
+                        "mobile app projects", "software development projects"):
+            cases.append((f"{verb} {subject}", "opportunities.search"))
     for verb in ("show", "list", "display"):
         for subject in ("projects", "qualified opportunities", "recent projects",
                         "projects requiring Python", "the latest five discovered projects"):
@@ -105,6 +109,8 @@ def _natural_language_action_cases():
             cases.append((f"{verb} {subject}", "qualification.evaluate_batch"))
     cases.extend((prompt, action) for prompt, action in (
         ("fetch more", "discovery.run"),
+        ("find React projects above INR 50,000", "discovery.run"),
+        ("search Truelancer for React projects", "discovery.run"),
         ("who is available", "team.availability"), ("who has capacity", "team.availability"),
         ("show employee workload", "team.availability"), ("list eligible employees", "team.eligible_employees"),
         ("find available employees", "team.availability"), ("show overloaded employees", "team.availability"),

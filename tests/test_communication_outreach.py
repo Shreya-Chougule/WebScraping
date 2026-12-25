@@ -607,6 +607,125 @@ def test_external_delivery_requires_explicit_gate_and_idempotent_provider_contra
     assert len(adapter.calls) == 1
 
 
+def test_email_draft_is_not_dispatched_and_admin_reviewed_send_is_idempotent():
+    assign_svc, _, comm_svc, repository, _, _, mock_adapter, _, _ = build_comm_harness()
+    assign_svc.manual_assign("proj-1", "emp-1")
+    contact = comm_svc.create_contact(ContactCreate(
+        project_id="proj-1", name="Synthetic verified contact",
+        email="recipient@example.test", is_verified=True,
+    ))
+    draft = comm_svc.trigger_outreach("proj-1", OutreachRequest(
+        contact_id=contact.id, channel=CommunicationChannel.EMAIL,
+        subject="Synthetic subject", body="Synthetic review-only body.",
+        draft_only=True, idempotency_key="email-draft-request-0001",
+    ))
+    assert draft.message.delivery_status == DeliveryStatus.MANUAL_PENDING
+    assert draft.message.sent_at is None
+    assert draft.conversation.initial_outreach_sent is False
+    assert mock_adapter.sent_log == []
+
+    class AuthorizedSyntheticAdapter:
+        supports_idempotency = True
+
+        def __init__(self):
+            self.calls = []
+
+        def send(self, **kwargs):
+            self.calls.append(kwargs)
+            return DeliveryResult(
+                delivered=True, delivery_status=DeliveryStatus.SENT,
+                external_message_id="synthetic-accepted-001",
+                detail="Synthetic provider accepted the test message.", is_dry_run=False,
+            )
+
+    adapter = AuthorizedSyntheticAdapter()
+    comm_svc.delivery_adapters[CommunicationChannel.EMAIL] = adapter
+    comm_svc.external_dispatch_enabled = True
+    readiness = comm_svc.delivery_readiness()
+    assert readiness.reviewed_admin_send_available is True
+    assert readiness.automatic_email_available is False
+
+    sent = comm_svc.dispatch_reviewed_email_draft(
+        draft.conversation.id, draft.message.id, confirmed=True,
+        idempotency_key="reviewed-send-request-0001", actor_user_id="test-admin",
+    )
+    assert sent.message.delivery_status == DeliveryStatus.SENT
+    assert sent.message.context["source_draft_id"] == draft.message.id
+    assert sent.conversation.initial_outreach_sent is True
+    follow_ups = FollowUpService(
+        repository=repository,
+        communication_service=comm_svc,
+        opportunity_provider=comm_svc.opportunity_provider,
+    )
+    scheduled = follow_ups.create_follow_up(FollowUpCreate(
+        project_id="proj-1", contact_id=contact.id,
+        channel=CommunicationChannel.EMAIL,
+        idempotency_key="reviewed-email-follow-up-0001",
+    ))
+    assert scheduled.status.value == "pending"
+    replay = comm_svc.dispatch_reviewed_email_draft(
+        draft.conversation.id, draft.message.id, confirmed=True,
+        idempotency_key="reviewed-send-request-0002", actor_user_id="test-admin",
+    )
+    assert replay.idempotent_replay is True
+    assert replay.message.id == sent.message.id
+    assert len(adapter.calls) == 1
+    assert repository.get_conversation(draft.conversation.id).status == ConversationStatus.AWAITING_REPLY
+
+
+def test_reviewed_email_dispatch_requires_confirmation_and_respects_opt_out():
+    assign_svc, _, comm_svc, _, _, _, _, _, _ = build_comm_harness()
+    assign_svc.manual_assign("proj-1", "emp-1")
+    contact = comm_svc.create_contact(ContactCreate(
+        project_id="proj-1", name="Synthetic contact", email="recipient@example.test", is_verified=True,
+    ))
+    draft = comm_svc.trigger_outreach("proj-1", OutreachRequest(
+        contact_id=contact.id, channel=CommunicationChannel.EMAIL,
+        subject="Review", body="Draft", draft_only=True,
+        idempotency_key="email-draft-request-0002",
+    ))
+    comm_svc.external_dispatch_enabled = True
+    with pytest.raises(InvalidCommunicationRequestError, match="confirmation"):
+        comm_svc.dispatch_reviewed_email_draft(
+            draft.conversation.id, draft.message.id, confirmed=False,
+            idempotency_key="reviewed-send-request-0003", actor_user_id="test-admin",
+        )
+    comm_svc.update_contact(contact.id, ContactUpdate(opted_out=True))
+    with pytest.raises(ContactOptedOutError):
+        comm_svc.dispatch_reviewed_email_draft(
+            draft.conversation.id, draft.message.id, confirmed=True,
+            idempotency_key="reviewed-send-request-0004", actor_user_id="test-admin",
+        )
+
+
+def test_delivery_status_is_sanitized_and_admin_dispatch_route_is_role_gated():
+    *_, client = build_comm_harness()
+    status_response = client.get(
+        "/communications/delivery-status",
+        headers={"Authorization": f"Bearer {make_token('viewer-1', 'viewer')}"},
+    )
+    assert status_response.status_code == 200
+    status_data = status_response.json()
+    assert status_data["external_dispatch_enabled"] is False
+    assert status_data["reviewed_admin_send_available"] is False
+    assert "api_key" not in status_response.text.lower()
+
+    body = {"confirmed": True, "idempotency_key": "reviewed-send-request-0005"}
+    denied = client.post(
+        "/communications/conversations/missing/drafts/missing/dispatch",
+        json=body,
+        headers={"Authorization": f"Bearer {make_token('viewer-1', 'viewer')}"},
+    )
+    assert denied.status_code == 403
+    admin_disabled = client.post(
+        "/communications/conversations/missing/drafts/missing/dispatch",
+        json=body,
+        headers={"Authorization": f"Bearer {make_token('admin-1', 'admin')}"},
+    )
+    assert admin_disabled.status_code == 409
+    assert "delivery is not enabled" in admin_disabled.json()["detail"]
+
+
 def test_enabled_delivery_adapter_failure_is_sanitized_and_not_reported_as_sent():
     assign_svc, _, comm_svc, _, _, _, _, _, _ = build_comm_harness()
     assign_svc.manual_assign("proj-1", "emp-1")

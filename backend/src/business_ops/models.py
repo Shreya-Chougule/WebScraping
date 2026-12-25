@@ -682,6 +682,29 @@ class OutreachRequest(BaseModel):
     context: Dict[str, str] = Field(default_factory=dict)
     idempotency_key: Optional[str] = Field(default=None, max_length=200)
     mark_manual_sent: bool = False
+    draft_only: bool = False
+
+
+class CommunicationDeliveryReadiness(BaseModel):
+    """Sanitized delivery capabilities; never includes provider credentials."""
+
+    provider_configured: bool
+    external_dispatch_enabled: bool
+    email_channel_permitted: bool
+    organization_automatic_mode: bool
+    global_paused: bool
+    reviewed_admin_send_available: bool
+    automatic_email_available: bool
+    status: Literal["ready", "provider_missing", "dispatch_disabled", "paused", "channel_restricted"]
+    message: str
+
+
+class ApprovedEmailDispatchRequest(BaseModel):
+    """Explicitly confirmed dispatch of one saved email draft."""
+
+    confirmed: bool
+    idempotency_key: str = Field(min_length=16, max_length=200)
+    model_config = ConfigDict(extra="forbid")
 
 
 class SendMessageRequest(BaseModel):

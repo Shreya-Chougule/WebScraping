@@ -20,9 +20,13 @@ def test_chat_status_reports_provider_and_viewer_capability_without_configuratio
     viewer = SimpleNamespace(id="user-2", role="viewer", organization_id="org-1", membership_id="membership-2")
     assert chat_status(member) == {
         "can_send": True, "generation_available": True,
+        "generation_reason_code": "configured_unverified",
+        "generation_status_message": "External answer generation is configured; availability is confirmed only when a request succeeds.",
         "external_processing_consent_required": False,
     }
     assert chat_status(viewer) == {
         "can_send": False, "generation_available": True,
+        "generation_reason_code": "configured_unverified",
+        "generation_status_message": "External answer generation is configured; availability is confirmed only when a request succeeds.",
         "external_processing_consent_required": False,
     }

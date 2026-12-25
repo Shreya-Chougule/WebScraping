@@ -31,6 +31,25 @@ def test_email_service_is_disabled_without_both_dispatch_and_feature_gates():
     assert service is not None
 
 
+def test_internal_notification_service_requires_its_gate_and_global_dispatch_gate():
+    values = {
+        "OUTBOUND_EMAIL_PROVIDER": "resend",
+        "RESEND_API_KEY": "synthetic-secret",
+        "RESEND_FROM_EMAIL": "onboarding@resend.dev",
+        "FRONTEND_PUBLIC_URL": "https://app.example.test",
+        "INTERNAL_NOTIFICATION_EMAIL_ENABLED": "false",
+        "EXTERNAL_EMAIL_DISPATCH_ENABLED": "true",
+    }
+    assert EmailDeliveryService.configured(values, gate="INTERNAL_NOTIFICATION_EMAIL_ENABLED") is None
+
+    values["INTERNAL_NOTIFICATION_EMAIL_ENABLED"] = "true"
+    values["EXTERNAL_EMAIL_DISPATCH_ENABLED"] = "false"
+    assert EmailDeliveryService.configured(values, gate="INTERNAL_NOTIFICATION_EMAIL_ENABLED") is None
+
+    values["EXTERNAL_EMAIL_DISPATCH_ENABLED"] = "true"
+    assert EmailDeliveryService.configured(values, gate="INTERNAL_NOTIFICATION_EMAIL_ENABLED") is not None
+
+
 def test_invitation_template_contains_verified_scope_expiry_and_single_use_link():
     adapter = RecordingAdapter()
     service = EmailDeliveryService(adapter, public_frontend_url="https://app.example.test")

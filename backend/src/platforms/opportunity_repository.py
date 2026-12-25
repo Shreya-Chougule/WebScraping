@@ -554,8 +554,12 @@ class TrustedSupabaseOpportunityRepository:
             error = getattr(response, "error", None)
             if error is not None:
                 code = error.get("code") if isinstance(error, dict) else getattr(error, "code", None)
-                if str(code) in {"40001", "23505"}:
+                if str(code) in {"40001", "23505"} or (
+                    name == "manually_approve_opportunity" and str(code) == "23514"
+                ):
                     raise OpportunityConflictError("The qualification request conflicts with a newer version or prior request.")
+                if name == "manually_approve_opportunity" and str(code) == "42501":
+                    raise PermissionError("An active organization Admin membership is required.")
                 raise RuntimeError("database RPC failed")
             data = getattr(response, "data", None)
             if isinstance(data, list):
@@ -575,10 +579,14 @@ class TrustedSupabaseOpportunityRepository:
             # conflict contract in both cases so callers return HTTP 409 rather
             # than disguising an idempotency/version conflict as 503.
             code = getattr(exc, "code", None)
-            if str(code) in {"40001", "23505"}:
+            if str(code) in {"40001", "23505"} or (
+                name == "manually_approve_opportunity" and str(code) == "23514"
+            ):
                 raise OpportunityConflictError(
                     "The qualification request conflicts with a newer version or prior request."
                 ) from None
+            if name == "manually_approve_opportunity" and str(code) == "42501":
+                raise PermissionError("An active organization Admin membership is required.") from None
             raise OpportunityRepositoryError("Organization-scoped opportunity persistence is unavailable.") from exc
 
     def submit_manual_intake(self, project: ExtractedProject, *, idempotency_key: str) -> dict[str, Any]:
@@ -1004,6 +1012,39 @@ class TrustedSupabaseOpportunityRepository:
             "p_score": score,
             "p_decision": decision,
             "p_idempotency_key": idempotency_key,
+        })
+
+    def manually_approve_opportunity(
+        self,
+        *,
+        association_id: str,
+        justification: str,
+        confirmed: bool,
+        idempotency_key: str,
+    ) -> dict[str, Any]:
+        """Persist an Admin decision without creating a commercial score.
+
+        Organization and reviewer identities come only from the trusted
+        authenticated membership context, never from request fields.
+        """
+        if self.context.role != "admin":
+            raise PermissionError("Organization Admin authorization is required.")
+        association_uuid = _require_uuid(association_id, "association ID")
+        if confirmed is not True:
+            raise ValueError("Explicit approval confirmation is required.")
+        if not isinstance(justification, str) or not 20 <= len(justification.strip()) <= 2000:
+            raise ValueError("A meaningful approval justification is required.")
+        if not isinstance(idempotency_key, str) or not 8 <= len(idempotency_key.strip()) <= 128:
+            raise ValueError("A valid approval idempotency key is required.")
+        if any(ord(character) < 32 or ord(character) == 127 for character in idempotency_key):
+            raise ValueError("The approval idempotency key contains invalid characters.")
+        return self._rpc("manually_approve_opportunity", {
+            "p_organization_id": self.context.organization_id,
+            "p_actor_id": self.context.user_id,
+            "p_association_id": association_uuid,
+            "p_justification": justification.strip(),
+            "p_confirmed": True,
+            "p_idempotency_key": idempotency_key.strip(),
         })
 
     def record_initial_qualification_evaluation(

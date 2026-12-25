@@ -233,6 +233,16 @@ function App() {
 
   // Navigation State
   const [activePage, setActivePage] = useState(() => pageForPath(window.location.pathname));
+  const [assistantPromptRequest, setAssistantPromptRequest] = useState(null);
+  const openAssistantWithPrompt = useCallback((message) => {
+    const text = String(message || '').trim();
+    if (!text) return;
+    setAssistantPromptRequest({ id: `${Date.now()}-${Math.random().toString(16).slice(2)}`, message: text });
+    setActivePage('assistant');
+  }, []);
+  const clearAssistantPrompt = useCallback((requestId) => {
+    setAssistantPromptRequest((current) => current?.id === requestId ? null : current);
+  }, []);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const mobileMenuButtonRef = useRef(null);
@@ -3130,6 +3140,8 @@ function App() {
               sourceNameById={sourceNameById}
               formatField={formatField}
               onInspectProject={(project) => setSelectedProject(project)}
+              onAskAssistant={openAssistantWithPrompt}
+              onNavigateAssignments={() => setActivePage('assignments')}
             />
           )}
 
@@ -3147,6 +3159,7 @@ function App() {
               onRetryProjectLoad={fetchAllProjects}
               formatField={formatField}
               onInspectProject={(project) => setSelectedProject(project)}
+              onAskAssistant={openAssistantWithPrompt}
             />
           )}
 
@@ -3256,9 +3269,9 @@ function App() {
               </section>
             </div>
           )}
-          {activePage === 'assistant' && <AIAssistantPage api={api} demoMode={DEMO_MODE} currentUser={currentUser} />}
+          {activePage === 'assistant' && <AIAssistantPage api={api} demoMode={DEMO_MODE} currentUser={currentUser} initialPromptRequest={assistantPromptRequest} onInitialPromptConsumed={clearAssistantPrompt} />}
           {['knowledge', 'communications', 'followups', 'deals', 'proposals'].includes(activePage) && (
-            <BusinessModulePage module={activePage} api={api} currentUser={currentUser} demoMode={DEMO_MODE} />
+            <BusinessModulePage module={activePage} api={api} currentUser={currentUser} demoMode={DEMO_MODE} onAskAssistant={openAssistantWithPrompt} />
           )}
           </>}
         </main>

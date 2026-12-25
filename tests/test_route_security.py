@@ -382,6 +382,7 @@ def test_platform_capability_reads_and_manual_intake_are_allowed_but_outcomes_st
     app.add_api_route("/platforms/qualification/config", lambda: {"configuration": None}, methods=["GET", "PUT"])
     app.add_api_route("/platforms/associations/test-id/qualification/evaluate", lambda: {"status": "pending"}, methods=["POST"])
     app.add_api_route("/platforms/associations/test-id/qualification/evidence", lambda: {"status": "pending"}, methods=["POST"])
+    app.add_api_route("/platforms/associations/test-id/qualification/manual-approve", lambda: {"status": "approved"}, methods=["POST"])
     app.add_api_route("/platforms/associations/test-id/qualification/history", lambda: {"items": []}, methods=["GET"])
     client = TestClient(app)
     headers = {"Authorization": "Bearer synthetic"}
@@ -400,13 +401,19 @@ def test_platform_capability_reads_and_manual_intake_are_allowed_but_outcomes_st
     assert client.put("/platforms/qualification/config", headers=headers).status_code == 503
     assert client.post("/platforms/associations/test-id/qualification/evaluate", headers=headers).status_code == 503
     assert client.post("/platforms/associations/test-id/qualification/evidence", headers=headers).status_code == 503
+    assert client.post("/platforms/associations/test-id/qualification/manual-approve", headers=headers, json={}).status_code == 503
     assert client.get("/platforms/associations/test-id/qualification/history", headers=headers).status_code == 200
     monkeypatch.setenv("QUALIFICATION_ATOMIC_RPC_ENABLED", "true")
     assert client.post("/platforms/associations/test-id/qualification/evidence", headers=headers).status_code == 200
+    assert client.post("/platforms/associations/test-id/qualification/manual-approve", headers=headers, json={}).status_code == 503
+    monkeypatch.setenv("MANUAL_QUALIFICATION_APPROVAL_ENABLED", "true")
+    assert client.post("/platforms/associations/test-id/qualification/manual-approve", headers=headers, json={}).status_code == 200
     monkeypatch.setenv("QUALIFICATION_ATOMIC_RPC_ENABLED", "false")
     monkeypatch.setenv("TRUELANCER_AUTOMATED_DISCOVERY_ENABLED", "true")
     assert client.post("/platforms/truelancer/discover", headers=headers, json={}).status_code == 200
     current_role["value"] = "viewer"
+    monkeypatch.setenv("QUALIFICATION_ATOMIC_RPC_ENABLED", "true")
+    assert client.post("/platforms/associations/test-id/qualification/manual-approve", headers=headers, json={}).status_code == 403
     assert client.post("/platforms/himalayas/discover", headers=headers, json={}).status_code == 403
     assert client.get("/platforms/associations/test-id/qualification/history", headers=headers).status_code == 403
 
@@ -420,6 +427,7 @@ def test_knowledge_router_and_platform_router_registration_respect_path_gates():
     assert "/platforms/performance" in registered_paths
     assert "/platforms/{platform_key}/outcomes" in registered_paths
     assert "/platforms/associations/{association_id}/qualification/history" in registered_paths
+    assert "/platforms/associations/{association_id}/qualification/manual-approve" in registered_paths
 
 
 def test_only_hosted_validated_business_routes_are_registered_and_released(monkeypatch):
@@ -598,6 +606,113 @@ def test_persistent_business_routes_remain_read_only_for_viewers(monkeypatch):
     assert client.post("/contacts", headers=headers, json={}).status_code == 403
     assert client.post("/assignments/auto-assign/project-a", headers=headers, json={}).status_code == 403
     assert reached == ["contacts"]
+
+
+def test_communication_delivery_routes_reach_handlers_with_role_boundary(monkeypatch):
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setenv("AUTH_MODE", "supabase")
+
+    def app_for(role):
+        reached = []
+        app = FastAPI()
+        app.add_middleware(
+            ProductionAuthMiddleware,
+            auth_validator=lambda _header: SimpleNamespace(role=role),
+        )
+        app.add_api_route(
+            "/communications/delivery-status",
+            lambda: reached.append("readiness") or {"available": False},
+            methods=["GET"],
+        )
+        app.add_api_route(
+            "/communications/conversations/conversation-a/drafts/draft-a/dispatch",
+            lambda: reached.append("dispatch") or {"ok": True},
+            methods=["POST"],
+        )
+        return TestClient(app), reached
+
+    viewer, viewer_reached = app_for("viewer")
+    assert viewer.get(
+        "/communications/delivery-status", headers={"Authorization": "Bearer test"}
+    ).status_code == 200
+    assert viewer.post(
+        "/communications/conversations/conversation-a/drafts/draft-a/dispatch",
+        headers={"Authorization": "Bearer test"}, json={},
+    ).status_code == 403
+    assert viewer_reached == ["readiness"]
+
+    admin, admin_reached = app_for("admin")
+    assert admin.post(
+        "/communications/conversations/conversation-a/drafts/draft-a/dispatch",
+        headers={"Authorization": "Bearer test"}, json={},
+    ).status_code == 200
+    assert admin_reached == ["dispatch"]
+
+
+def test_unreviewed_communication_routes_remain_blocked(monkeypatch):
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setenv("AUTH_MODE", "supabase")
+    reached = []
+    app = FastAPI()
+    app.add_middleware(
+        ProductionAuthMiddleware,
+        auth_validator=lambda _header: SimpleNamespace(role="admin"),
+    )
+    app.add_api_route(
+        "/communications/unreviewed-bulk-dispatch",
+        lambda: reached.append(True) or {"ok": True},
+        methods=["POST"],
+    )
+    response = TestClient(app).post(
+        "/communications/unreviewed-bulk-dispatch",
+        headers={"Authorization": "Bearer test"}, json={},
+    )
+    assert response.status_code == 503
+    assert reached == []
+
+
+def test_notification_email_preference_exact_routes_require_auth_and_reach_handlers(monkeypatch):
+    from src.business_ops.notification_router import get_notification_repository, router
+
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setenv("AUTH_MODE", "supabase")
+
+    class PreferenceRepository:
+        enabled = False
+
+        def email_notifications_enabled(self):
+            return self.enabled
+
+        def set_email_notifications_enabled(self, enabled):
+            self.enabled = enabled
+            return enabled
+
+    repository = PreferenceRepository()
+
+    def validate(authorization):
+        if authorization not in {"Bearer admin", "Bearer viewer"}:
+            raise HTTPException(status_code=401, detail="Authentication required.")
+        return SimpleNamespace(role="admin" if authorization == "Bearer admin" else "viewer")
+
+    app = FastAPI()
+    app.add_middleware(ProductionAuthMiddleware, auth_validator=validate)
+    app.include_router(router)
+    app.dependency_overrides[get_notification_repository] = lambda: repository
+    client = TestClient(app)
+
+    assert client.get("/notifications/email-preference").status_code == 401
+    viewer_headers = {"Authorization": "Bearer viewer"}
+    assert client.get("/notifications/email-preference", headers=viewer_headers).json() == {"enabled": False}
+    assert client.put(
+        "/notifications/email-preference", headers=viewer_headers, json={"enabled": True}
+    ).json() == {"enabled": True}
+    admin_headers = {"Authorization": "Bearer admin"}
+    assert client.get("/notifications/email-preference", headers=admin_headers).json() == {"enabled": True}
+    assert client.put(
+        "/notifications/email-preference", headers=admin_headers, json={"enabled": False}
+    ).json() == {"enabled": False}
+    assert client.post("/notifications/email-preference", headers=admin_headers, json={}).status_code == 503
+    assert client.get("/notifications/email-preference/another-user", headers=admin_headers).status_code == 503
 
 
 def test_invalid_auth_configuration_never_skips_middleware_authentication(monkeypatch):

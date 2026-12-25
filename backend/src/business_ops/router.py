@@ -43,6 +43,7 @@ from .authorization import BusinessAuthorizationError
 from .communication_service import (
     AutomationPausedError,
     ChannelNotPermittedError,
+    CommunicationDispatchDisabledError,
     CommunicationError,
     CommunicationOpportunityNotFoundError,
     CommunicationService,
@@ -65,6 +66,8 @@ from .models import (
     AutoAssignRequest,
     AutomationSettings,
     AutomationSettingsUpdate,
+    ApprovedEmailDispatchRequest,
+    CommunicationDeliveryReadiness,
     CollaboratorAddRequest,
     CollaboratorMutationResponse,
     ContactCreate,
@@ -555,6 +558,8 @@ def _translate_communication_error(exc: CommunicationError) -> HTTPException:
         return HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="The requested operation is not authorized.")
     if isinstance(exc, DeliveryProviderError):
         return HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Message delivery could not be confirmed. Check the communication history before retrying.")
+    if isinstance(exc, CommunicationDispatchDisabledError):
+        return HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Email delivery is not enabled for this organization and server.")
     if isinstance(
         exc,
         (
@@ -674,6 +679,39 @@ communications_router = APIRouter(
     tags=["communications"],
     dependencies=[Depends(get_trusted_business_context)],
 )
+
+
+@communications_router.get("/delivery-status", response_model=CommunicationDeliveryReadiness)
+def get_email_delivery_status(
+    current_user: CurrentUser = Depends(require_authenticated),
+    service: CommunicationService = Depends(get_communication_service),
+):
+    """Report sanitized email delivery capability without provider details."""
+    try:
+        return service.delivery_readiness()
+    except (CommunicationError, BusinessAuthorizationError) as exc:
+        raise _translate_communication_error(exc) from exc
+
+
+@communications_router.post(
+    "/conversations/{conversation_id}/drafts/{draft_message_id}/dispatch",
+    response_model=OutreachResponse,
+)
+def dispatch_reviewed_email_draft(
+    conversation_id: str,
+    draft_message_id: str,
+    payload: ApprovedEmailDispatchRequest,
+    current_user: CurrentUser = Depends(require_admin),
+    service: CommunicationService = Depends(get_communication_service),
+):
+    """Explicitly dispatch one saved email draft after an Admin confirmation."""
+    try:
+        return service.dispatch_reviewed_email_draft(
+            conversation_id, draft_message_id, confirmed=payload.confirmed,
+            idempotency_key=payload.idempotency_key, actor_user_id=current_user.id,
+        )
+    except (CommunicationError, BusinessAuthorizationError) as exc:
+        raise _translate_communication_error(exc) from exc
 
 
 @communications_router.get(

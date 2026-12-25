@@ -52,6 +52,7 @@ Four-member workstreams cover backend/security integration, React frontend, plat
 
 ## Authoritative project documents
 
+- [Practical User Guide](README/USER_GUIDE.md)
 - [Project Roadmap](README/PROJECT_ROADMAP.md)
 - [Technical Documentation](README/TECHNICAL_DOCUMENTATION.md)
 - [AI Assistant module-to-action coverage](README/AI_ASSISTANT_MODULE_COVERAGE.md)

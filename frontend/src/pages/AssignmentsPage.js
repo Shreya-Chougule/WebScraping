@@ -411,7 +411,7 @@ function DemoAssignmentsPage({
   );
 }
 
-function PersistentAssignmentsPage({ api, currentUser, canManage, onInspectProject }) {
+function PersistentAssignmentsPage({ api, currentUser, canManage, onInspectProject, onAskAssistant }) {
   const [assignments, setAssignments] = useState([]);
   const [projects, setProjects] = useState([]);
   const [workforce, setWorkforce] = useState([]);
@@ -510,6 +510,7 @@ function PersistentAssignmentsPage({ api, currentUser, canManage, onInspectProje
             <div><strong>{project.title || 'Untitled opportunity'}</strong><p className="muted-text">{project.qualifying_status} · {project.qualification_score == null ? 'score unavailable' : `${project.qualification_score}/100`}</p><span>{assigned ? `Owner: ${owner?.full_name || 'Assigned employee'}` : assignment?.status === 'queued' ? 'In shared queue' : 'Unassigned'}</span></div>
             <div className="business-module-actions">
               <button type="button" className="secondary-btn" onClick={() => onInspectProject?.(project)}>Details</button>
+              {currentUser?.role !== 'viewer' && <button type="button" className="secondary-btn" onClick={() => onAskAssistant?.(`Recommend suitable employees for the opportunity "${project.title || project.id}" using only verified skills, availability, capacity, and workload. Do not assign anyone unless the existing organization policy authorizes it.`)}>Ask AI</button>}
               {eligibleManager && <button type="button" className="secondary-btn" disabled={recommendationBusy === project.id || Boolean(busyId)} onClick={() => loadRecommendations(project)}>
                 {recommendationBusy === project.id ? 'Checking fit…' : recommendations[project.id] ? 'Refresh recommendations' : 'Recommend employee'}
               </button>}
@@ -605,7 +606,7 @@ function isAdminRole(role) { return role === 'admin'; }
 
 export default function AssignmentsPage(props) {
   if (props.demoMode === false) {
-    return <PersistentAssignmentsPage api={props.api} currentUser={props.currentUser} canManage={props.canManageAssignments} onInspectProject={props.onInspectProject} />;
+    return <PersistentAssignmentsPage api={props.api} currentUser={props.currentUser} canManage={props.canManageAssignments} onInspectProject={props.onInspectProject} onAskAssistant={props.onAskAssistant} />;
   }
   return <DemoAssignmentsPage {...props} />;
 }

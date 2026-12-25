@@ -9,6 +9,7 @@ from src.business_ops.persistent_schedule import ContextBoundSupabaseScheduleRep
 from src.business_ops.persistent_runtime import build_scoped_persistence_adapters
 from src.chat.models import ChatMessage, Conversation, ConversationDetailResponse, MessageRole
 from src.chat.repository import ContextBoundSupabaseChatRepository
+from src.platforms.opportunity_repository import TrustedSupabaseOpportunityRepository
 
 
 class _RpcCall:
@@ -92,6 +93,32 @@ def test_notification_read_rpc_uses_only_current_recipient_context():
     name, params = client.calls[0]
     assert name == "mark_business_notification_read"
     assert params == {"p_organization_id": "org-a", "p_user_id": "actor-a", "p_event_id": "event-a"}
+
+
+def test_email_preference_false_is_a_valid_saved_recipient_preference():
+    client = _Client(responses={"get_own_organization_email_preference": False})
+    repository = ContextBoundSupabaseNotifications(client, _context("viewer"))
+
+    assert repository.email_notifications_enabled() is False
+
+    name, params = client.calls[0]
+    assert name == "get_own_organization_email_preference"
+    assert params == {"p_organization_id": "org-a", "p_user_id": "actor-a"}
+
+
+def test_email_preference_update_uses_only_the_authenticated_tenant_and_recipient():
+    client = _Client(responses={"set_own_organization_email_preference": True})
+    repository = ContextBoundSupabaseNotifications(client, _context("employee"))
+
+    assert repository.set_email_notifications_enabled(True) is True
+
+    name, params = client.calls[0]
+    assert name == "set_own_organization_email_preference"
+    assert params == {
+        "p_organization_id": "org-a",
+        "p_user_id": "actor-a",
+        "p_enabled": True,
+    }
 
 
 def test_notification_listing_joins_only_current_users_receipts_and_events():
@@ -438,3 +465,50 @@ def test_main_application_imports_through_backend_package_namespace():
     import backend.main as main
 
     assert main.app is not None
+
+
+def test_manual_qualification_repository_uses_trusted_admin_identity_and_tenant():
+    result = {
+        "organization_id": "org-a", "id": "association-a",
+        "qualifying_status": "approved", "qualification_method": "manual",
+        "qualification_score": None,
+    }
+    client = _Client(responses={"manually_approve_opportunity": result})
+    repository = TrustedSupabaseOpportunityRepository(client, _context("admin"))
+    assert repository.manually_approve_opportunity(
+        association_id="11111111-1111-4111-8111-111111111111",
+        justification="A sufficiently detailed synthetic business justification.",
+        confirmed=True,
+        idempotency_key="manual-approval-repo-01",
+    ) == result
+    name, params = client.calls[0]
+    assert name == "manually_approve_opportunity"
+    assert params == {
+        "p_organization_id": "org-a",
+        "p_actor_id": "actor-a",
+        "p_association_id": "11111111-1111-4111-8111-111111111111",
+        "p_justification": "A sufficiently detailed synthetic business justification.",
+        "p_confirmed": True,
+        "p_idempotency_key": "manual-approval-repo-01",
+    }
+
+
+def test_manual_qualification_repository_denies_non_admin_and_invalid_key():
+    client = _Client()
+    viewer_repository = TrustedSupabaseOpportunityRepository(client, _context("viewer"))
+    with pytest.raises(PermissionError):
+        viewer_repository.manually_approve_opportunity(
+            association_id="11111111-1111-4111-8111-111111111111",
+            justification="A sufficiently detailed synthetic business justification.",
+            confirmed=True,
+            idempotency_key="manual-approval-repo-02",
+        )
+    admin_repository = TrustedSupabaseOpportunityRepository(client, _context("admin"))
+    with pytest.raises(ValueError, match="idempotency"):
+        admin_repository.manually_approve_opportunity(
+            association_id="11111111-1111-4111-8111-111111111111",
+            justification="A sufficiently detailed synthetic business justification.",
+            confirmed=True,
+            idempotency_key="short",
+        )
+    assert client.calls == []

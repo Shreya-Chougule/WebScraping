@@ -15,7 +15,7 @@ function mapSavedMessage(message) {
   };
 }
 
-export default function AIAssistantPage({ api, demoMode = false, currentUser }) {
+export default function AIAssistantPage({ api, demoMode = false, currentUser, initialPromptRequest = null, onInitialPromptConsumed }) {
   const [conversations, setConversations] = useState([]);
   const [activeId, setActiveId] = useState('');
   const [historyError, setHistoryError] = useState('');
@@ -94,6 +94,23 @@ export default function AIAssistantPage({ api, demoMode = false, currentUser }) 
     });
     return () => { cancelled = true; };
   }, [activeConversation?.serverId, activeId, api]);
+
+  useEffect(() => {
+    if (!initialPromptRequest?.id || readOnly || historyLoading) return;
+    if (!conversations.length) {
+      const conversation = {
+        id: `local-${initialPromptRequest.id}`,
+        title: 'New conversation',
+        messages: [],
+        createdAt: new Date().toISOString(),
+        messageCount: 0,
+      };
+      setConversations([conversation]);
+      setActiveId(conversation.id);
+    } else if (!activeId) {
+      setActiveId(conversations[0].id);
+    }
+  }, [activeId, conversations, historyLoading, initialPromptRequest?.id, readOnly]);
 
   useEffect(() => {
     if (!api || demoMode) return undefined;
@@ -247,7 +264,7 @@ export default function AIAssistantPage({ api, demoMode = false, currentUser }) 
         </aside>
         <section className="assistant-chat-panel" aria-label="Assistant conversation">
           <div className="assistant-panel-header"><div><strong>ScrapeScout Assistant</strong><span>{demoMode ? 'Local demo · synthetic data' : readOnly ? 'Your saved conversations are available to review.' : providerStatus?.generation_available ? 'Your records stay private. External answers are optional.' : providerStatus?.status_unavailable ? 'I can’t check response availability right now; I’ll explain if a service is unavailable.' : 'You can still ask about approved company information.'}</span></div><span className="assistant-status-dot">{demoMode ? 'Demo' : providerStatus?.generation_available ? (providerStatus.generation_reason_code === 'configured_unverified' ? 'Configured' : 'Ready') : providerStatus ? 'Limited' : 'Checking'}</span></div>
-          {activeConversation ? <AssistantConversation key={activeConversation.id} showActivityPanels={false} onAgentActivity={() => setAgentRefreshToken((value) => value + 1)} sessionKey={activeConversation.id} consentScope={currentUser?.organization_id && currentUser?.id ? `${currentUser.organization_id}:${currentUser.id}` : ''} initialMessages={activeConversation.messages} onMessagesChange={updateActiveMessages} api={api} demoMode={demoMode} readOnly={readOnly} role={currentUser?.role || 'viewer'} providerAvailable={Boolean(providerStatus?.generation_available)} externalProcessingConsentRequired={Boolean(providerStatus?.external_processing_consent_required)} initialConversationId={activeConversation.serverId} onConversationId={(serverId) => setConversations((current) => current.map((conversation) => conversation.id === activeId ? { ...conversation, serverId } : conversation))} /> : <div className="assistant-empty-state"><h3>{readOnly ? 'Conversation history' : 'Start a conversation'}</h3><p>Your chat history is private to your authenticated account.</p>{!readOnly && <button type="button" className="primary-btn" onClick={createConversation}>New chat</button>}</div>}
+          {activeConversation ? <AssistantConversation key={activeConversation.id} showActivityPanels={false} onAgentActivity={() => setAgentRefreshToken((value) => value + 1)} sessionKey={activeConversation.id} consentScope={currentUser?.organization_id && currentUser?.id ? `${currentUser.organization_id}:${currentUser.id}` : ''} initialMessages={activeConversation.messages} onMessagesChange={updateActiveMessages} api={api} demoMode={demoMode} readOnly={readOnly} role={currentUser?.role || 'viewer'} providerAvailable={Boolean(providerStatus?.generation_available)} externalProcessingConsentRequired={Boolean(providerStatus?.external_processing_consent_required)} initialConversationId={activeConversation.serverId} initialPromptRequest={initialPromptRequest} onInitialPromptConsumed={onInitialPromptConsumed} onConversationId={(serverId) => setConversations((current) => current.map((conversation) => conversation.id === activeId ? { ...conversation, serverId } : conversation))} /> : <div className="assistant-empty-state"><h3>{readOnly ? 'Conversation history' : 'Start a conversation'}</h3><p>Your chat history is private to your authenticated account.</p>{!readOnly && <button type="button" className="primary-btn" onClick={createConversation}>New chat</button>}</div>}
         </section>
         {!demoMode && <aside id="assistant-activity-sidebar" className="assistant-activity-sidebar" aria-label="Assistant activity and automation" hidden={activityCollapsed}>
           <div className="assistant-activity-sidebar-heading"><h3>Activity &amp; automation</h3><button type="button" className="secondary-btn" aria-label="Hide activity panel" title="Hide activity panel" onClick={() => setActivityCollapsed(true)}>›</button></div>

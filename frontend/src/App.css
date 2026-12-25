@@ -2968,6 +2968,105 @@ textarea { line-height: 1.5; }
 .assistant-chat-panel { display: flex; flex-direction: column; min-height: 0; }
 .assistant-chat-panel > .assistant-conversation { flex: 1 1 auto; min-height: 0; }
 .assistant-conversation { min-height: 0; }
+
+/* Qualification workspace: the shared record row is a flex layout, which is
+   inappropriate for the configuration section and caused compressed rubric
+   columns. Keep the rubric as a readable block and constrain only its grids. */
+.qualification-criteria-panel {
+  display: block;
+  min-width: 0;
+  margin: 16px 0;
+  padding: clamp(14px, 1.5vw, 22px);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-panel);
+  background: var(--bg-surface);
+}
+.qualification-criteria-panel .panel-header { align-items: flex-start; }
+.qualification-criteria-panel h4 { margin: 16px 0 8px; }
+.qualification-criteria-panel .filters-grid-advanced {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
+  align-items: start;
+}
+.qualification-service-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr));
+  gap: 6px 22px;
+  padding-left: 20px;
+}
+.qualification-weight-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
+  gap: 8px;
+  margin: 0;
+}
+.qualification-weight-grid > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+  padding: 9px 11px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 9px;
+  background: var(--bg-surface-elevated);
+}
+.qualification-weight-grid dt { text-transform: capitalize; overflow-wrap: anywhere; }
+.qualification-weight-grid dd { margin: 0; white-space: nowrap; font-weight: 650; }
+.qualification-page-actions, .qualification-lead-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.qualification-lead-list { gap: 10px; }
+.qualification-lead-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(max-content, 15rem);
+  align-items: center;
+  gap: 16px;
+}
+.qualification-lead-summary { min-width: 0; overflow-wrap: anywhere; }
+.qualification-lead-summary > p { margin: 7px 0 0; }
+.qualification-lead-actions { justify-content: flex-end; }
+.qualification-lead-actions > button { min-width: 5.5rem; white-space: nowrap; }
+.qualification-missing-evidence { color: var(--text-secondary); }
+.qualification-batch-progress { margin: 12px 0; color: var(--text-secondary); }
+.qualification-evidence-sections { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr)); gap: 12px; margin-top: 10px; }
+.qualification-evidence-sections > section { min-width: 0; padding: 12px 14px; border-left: 2px solid var(--border-subtle); background: var(--bg-surface-elevated); }
+.qualification-evidence-sections h4 { margin: 0 0 7px; text-transform: capitalize; }
+.qualification-evidence-sections p { margin: 6px 0; }
+.qualification-evidence-sections dl { display: grid; gap: 7px; margin: 0; }
+.qualification-evidence-sections dl > div { display: grid; grid-template-columns: minmax(7rem, 0.7fr) minmax(0, 1.3fr); gap: 8px; }
+.qualification-evidence-sections dt { text-transform: capitalize; color: var(--text-secondary); }
+.qualification-evidence-sections dd { margin: 0; overflow-wrap: anywhere; }
+.qualification-history-list { display: grid; gap: 12px; padding-left: 22px; }
+.qualification-history-list li { display: grid; gap: 4px; }
+.qualification-history-list p { margin: 2px 0; }
+.qualification-modal-backdrop { position: fixed; inset: 0; z-index: 1400; display: grid; place-items: center; padding: 18px; overflow-y: auto; background: rgb(9 15 23 / 68%); }
+.qualification-manual-modal { width: min(760px, 100%); max-height: min(92dvh, 900px); overflow-y: auto; padding: clamp(18px, 3vw, 28px); border: 1px solid var(--border-subtle); border-radius: var(--radius-dialog); background: var(--bg-surface); box-shadow: var(--shadow-lg); }
+.qualification-manual-modal h2, .qualification-manual-modal h3 { margin-top: 0; }
+.qualification-manual-project, .qualification-manual-evidence { margin: 16px 0; }
+.qualification-manual-project p { max-height: 9rem; overflow-y: auto; white-space: pre-wrap; }
+.qualification-manual-project dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); gap: 8px 16px; }
+.qualification-manual-project dl > div { min-width: 0; }
+.qualification-manual-project dt { color: var(--text-secondary); }
+.qualification-manual-project dd { margin: 3px 0 0; overflow-wrap: anywhere; }
+.qualification-manual-modal textarea { min-height: 100px; }
+.qualification-manual-modal .checkbox-row { align-items: flex-start; }
+.business-module-header-actions { margin: 0; padding: 0; border: 0; }
+@media (max-width: 760px) {
+  .qualification-lead-row { grid-template-columns: minmax(0, 1fr); align-items: stretch; }
+  .qualification-lead-actions { justify-content: flex-start; }
+}
+@media (max-width: 520px) {
+  .qualification-page-actions { width: 100%; justify-content: stretch; }
+  .qualification-page-actions > button { flex: 1 1 8rem; }
+  .qualification-lead-actions > button { flex: 1 1 auto; }
+  .qualification-modal-backdrop { align-items: end; padding: 0; }
+  .qualification-manual-modal { width: 100%; max-height: 96dvh; border-radius: 18px 18px 0 0; }
+  .qualification-evidence-sections dl > div { grid-template-columns: 1fr; gap: 2px; }
+}
 .assistant-conversation > .assistant-message-list { min-height: 0; flex: 1 1 0; overflow-y: auto; overscroll-behavior: contain; }
 .assistant-composer { position: relative; bottom: auto; }
 .assistant-history[hidden] { display: none; }

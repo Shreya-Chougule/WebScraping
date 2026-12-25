@@ -122,7 +122,10 @@ def get_email_notification_preference(
     try:
         return {"enabled": repository.email_notifications_enabled()}
     except NotificationPersistenceUnavailable as exc:
-        raise HTTPException(status_code=503, detail="Email notification preferences are unavailable until the reviewed database migration is activated.") from exc
+        raise HTTPException(
+            status_code=503,
+            detail="Your email notification preference could not be loaded. Refresh and try again; contact an administrator if the problem continues.",
+        ) from exc
 
 
 @router.put("/email-preference")
@@ -133,4 +136,7 @@ def set_email_notification_preference(
     try:
         return {"enabled": repository.set_email_notifications_enabled(payload.enabled)}
     except (NotificationPersistenceUnavailable, ValueError) as exc:
-        raise HTTPException(status_code=503, detail="Email notification preference could not be saved.") from exc
+        raise HTTPException(
+            status_code=503,
+            detail="Your email notification preference could not be saved. Try again; contact an administrator if the problem continues.",
+        ) from exc

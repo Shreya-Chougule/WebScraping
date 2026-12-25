@@ -169,7 +169,7 @@ function ProjectExportDownload({ execution, api }) {
   </div>;
 }
 
-export default function AssistantConversation({ compact = false, showActivityPanels = true, onAgentActivity, sessionKey = 'assistant', title = 'Message the assistant', initialMessages, onMessagesChange, api, demoMode = false, readOnly = false, role = 'viewer', providerAvailable = false, externalProcessingConsentRequired = false, consentScope = '', initialConversationId, onConversationId }) {
+export default function AssistantConversation({ compact = false, showActivityPanels = true, onAgentActivity, sessionKey = 'assistant', title = 'Message the assistant', initialMessages, onMessagesChange, api, demoMode = false, readOnly = false, role = 'viewer', providerAvailable = false, externalProcessingConsentRequired = false, consentScope = '', initialConversationId, onConversationId, initialPromptRequest = null, onInitialPromptConsumed }) {
   const [localMessages, setLocalMessages] = useState(initialMessages || []);
   const messages = initialMessages === undefined ? localMessages : initialMessages;
   const [draft, setDraft] = useState('');
@@ -190,6 +190,18 @@ export default function AssistantConversation({ compact = false, showActivityPan
   const showConsentControl = !demoMode && (externalProcessingConsentRequired || externalProcessingConsent);
   const messageListRef = useRef(null);
   const inputRef = useRef(null);
+  const consumedPromptRequestRef = useRef('');
+
+  useEffect(() => {
+    const requestId = String(initialPromptRequest?.id || '');
+    const message = String(initialPromptRequest?.message || '').trim();
+    if (!requestId || !message || requestId === consumedPromptRequestRef.current || readOnly) return;
+    consumedPromptRequestRef.current = requestId;
+    setDraft(message);
+    setError('');
+    inputRef.current?.focus();
+    onInitialPromptConsumed?.(requestId);
+  }, [initialPromptRequest?.id, initialPromptRequest?.message, onInitialPromptConsumed, readOnly]);
 
   useEffect(() => {
     if (initialConversationId) setConversationId(initialConversationId);

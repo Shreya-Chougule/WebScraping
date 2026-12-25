@@ -134,7 +134,7 @@ class CommunicationDouble:
     def trigger_outreach(self, opportunity, request, *, actor_user_id):
         assert opportunity == OPPORTUNITY and actor_user_id == self.context.user_id
         self.request = request
-        if request.channel != CommunicationChannel.MANUAL:
+        if not request.draft_only:
             self.dispatch_calls += 1
         message = SimpleNamespace(
             id="draft-0000001", delivery_status=DeliveryStatus.MANUAL_PENDING,
@@ -157,7 +157,8 @@ def test_outreach_action_persists_only_manual_review_draft():
     ), idempotency_key="agent-draft-01")
 
     assert result["available"] is True
-    assert communications.request.channel == CommunicationChannel.MANUAL
+    assert communications.request.channel == CommunicationChannel.EMAIL
+    assert communications.request.draft_only is True
     assert communications.request.mark_manual_sent is False
     assert communications.request.body == "A synthetic draft for human review."
     assert communications.dispatch_calls == 0

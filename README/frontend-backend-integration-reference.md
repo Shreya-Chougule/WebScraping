@@ -522,3 +522,20 @@ The Gemini planner payload now uses `functionCallingConfig.mode=AUTO` without `a
 Final local regression after provider and local routing corrections: backend 1,525 passed (12 existing warnings); frontend 159 passed in 19 suites; production build, Python compilation, dependency check and whitespace check passed. An authenticated test exposed that explicit negative data-use context could be parsed as a project entity; query parsing and the runtime now preserve the exclusion and deny local/model-proposed lookups. The auth session expired before browser retest, and the running backend predates these final parser/runtime changes. Restart, sign in, and verify both full-page and floating assistants before treating the UI path as accepted.
 
 Authenticated browser verification after restart: both assistant surfaces generated synthetic responses through the live Gemini-backed `/chat` integration (HTTP 200, `generation_status=generated`, planner `gemini`, no source or execution records). A prompt expressly excluding company/project data returned a general explanation rather than a business record. Conversation messages persisted and were visible in both surfaces after refresh. The UI still reports action review/execution history unavailable; that does not constitute Tasks 6/7 acceptance. Worker flags remain disabled and migrations 28-30 remain hosted-pending.
+
+### 2026-12-25 local integration correction
+
+`GET /communications/delivery-status` and `POST /communications/conversations/{conversation_id}/drafts/{draft_message_id}/dispatch` are now exact entries in the production middleware's validated route set. Readiness remains authenticated and tenant-scoped; dispatch is Admin-only in both middleware and route dependency. The route-security and communication suites passed 44 tests, including viewer denial, Admin reachability, and a negative check that an unreviewed Communications path remains blocked. The backend process already listening on port 8000 still returned 503 for both repaired paths and must be restarted before the changed middleware is active.
+
+The persistent Qualified Leads screen now offers a bounded sequential evaluation of loaded pending opportunities through the existing API, reports saved outcomes, and uses per-association idempotency keys for safe in-session continuation. A generic flex-row style was removed from the criteria panel after identifying it as the cause of narrow, broken criteria layout. Contextual AI buttons in qualification, assignment, and supported business modules prefill the existing assistant; they do not execute unless the user sends the prompt. Frontend tests for those screens and startup API configuration passed 37 tests. These are local contract/component tests, not authenticated hosted business-operation proof.
+
+Frontend `npm start` now defaults to loopback port 3012. `SCRAPESCOUT_FRONTEND_PORT` or a `PORT` environment value can override it. Unless explicitly overridden, API calls use `http://127.0.0.1:8000`. No hosted migration, provider call, email dispatch, deployment, or production gate change was made.
+
+### Notification preference API
+
+- `GET /notifications/email-preference` returns `{ "enabled": boolean }` for the authenticated user's own active organization membership.
+- `PUT /notifications/email-preference` accepts `{ "enabled": boolean }` and persists only the current user's preference. Extra client-supplied user or organization identity is not part of the request contract.
+- Both exact routes are in the production middleware allowlist; authentication and the trusted organization context remain required. A boolean `false` is a successfully loaded disabled preference.
+- A persistence failure is reported as an inability to load/save the user's preference, not as proof that a migration is missing.
+
+Internal notification email remains gated independently from invitation and client outreach delivery. Resend provider acceptance is not inbox-delivery confirmation.

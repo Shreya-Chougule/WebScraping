@@ -28,12 +28,26 @@ services:
         sync: false
       - key: OUTBOUND_EMAIL_PROVIDER
         value: ""
+      - key: FRONTEND_PUBLIC_URL
+        value: https://scrapescout.vercel.app
       - key: RESEND_API_KEY
         sync: false
       - key: RESEND_FROM_EMAIL
         sync: false
       - key: EXTERNAL_EMAIL_DISPATCH_ENABLED
         value: "false"
+      - key: INVITATION_EMAIL_DELIVERY_ENABLED
+        value: "false"
+      - key: INTERNAL_NOTIFICATION_EMAIL_ENABLED
+        value: "false"
+      - key: MULTI_ADMIN_MANAGEMENT_ENABLED
+        value: "false"
+      - key: TEAM_MANAGER_INVITATION_WORKFLOW_ENABLED
+        value: "false"
+      - key: EMAIL_DELIVERY_TIMEOUT_SECONDS
+        value: "12"
+      - key: EMAIL_DELIVERY_MAX_ATTEMPTS
+        value: "2"
       - key: TRUELANCER_AUTOMATED_DISCOVERY_ENABLED
         value: "true"
       - key: TRUELANCER_DISCOVERY_MAX_PAGES

@@ -37,6 +37,13 @@ for _feature_gate in (
     "AGENT_AUTOMATION_EVENT_LEDGER_ENABLED",
     "AGENT_AUTOMATION_GLOBAL_CONTROL_ENABLED",
     "PLATFORM_OUTCOME_LEDGER_ENABLED",
+    "WORKFORCE_SKILLS_ENABLED",
+    "TEAM_MANAGEMENT_WRITES_ENABLED",
+    "TEAM_MANAGER_INVITATION_WORKFLOW_ENABLED",
+    "MULTI_ADMIN_MANAGEMENT_ENABLED",
+    "INVITATION_EMAIL_DELIVERY_ENABLED",
+    "INTERNAL_NOTIFICATION_EMAIL_ENABLED",
+    "EXTERNAL_EMAIL_DISPATCH_ENABLED",
 ):
     os.environ[_feature_gate] = "false"
 # Never let the local developer .env turn a test into a real backend or
@@ -48,8 +55,11 @@ for _secret_name in (
     "GEMINI_API_KEY",
     "SCRAPER_API_KEY",
     "SUPABASE_ANON_KEY",
+    "RESEND_API_KEY",
 ):
     os.environ[_secret_name] = ""
+os.environ["OUTBOUND_EMAIL_PROVIDER"] = ""
+os.environ["RESEND_FROM_EMAIL"] = ""
 
 
 class _TestSupabaseClient:

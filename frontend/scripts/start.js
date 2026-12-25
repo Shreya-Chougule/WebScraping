@@ -3,7 +3,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
-const { resolveDevelopmentApiBase } = require('./apiConfig');
+const { resolveDevelopmentApiBase, resolveDevelopmentPort } = require('./apiConfig');
 
 const workspaceRoot = path.resolve(__dirname, '..', '..');
 const rootEnvPath = path.join(workspaceRoot, '.env');
@@ -17,6 +17,10 @@ process.env.REACT_APP_API_BASE_URL = resolveDevelopmentApiBase({
   existingApiBase: process.env.REACT_APP_API_BASE_URL,
   rootEnvContents,
 });
+process.env.PORT = resolveDevelopmentPort(
+  process.env.SCRAPESCOUT_FRONTEND_PORT,
+  process.env.PORT,
+);
 // This local development command is deliberately loopback-only. A separate
 // reviewed launcher is required before any LAN interface can be exposed.
 process.env.HOST = '127.0.0.1';
