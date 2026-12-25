@@ -41,8 +41,8 @@ from src.pipeline import run_truelancer_pipeline
 # Fixtures
 
 def test_default_timeout_allows_scraperapi_upstream_retry_window():
-    assert DEFAULT_TIMEOUT == 80
-    assert ScraperAPIClient(api_key="test-key").timeout == 80
+    assert DEFAULT_TIMEOUT == 100
+    assert ScraperAPIClient(api_key="test-key").timeout == 100
 # ---------------------------------------------------------------------------
 
 @pytest.fixture
@@ -352,6 +352,31 @@ def test_scrape_truelancer_pages_with_scraperapi_fetcher(mock_get, fake_api_key)
     assert len(projects) == 1
     assert "React" in projects[0].title
     assert projects[0].category in ("Web", "Web Development", "General Software")
+
+
+@patch("src.scraperapi_provider.requests.get")
+def test_truelancer_discovery_path_uses_provider_default_timeout(mock_get, monkeypatch, fake_api_key):
+    """The production adapter path leaves provider timeout at the 100s default."""
+    monkeypatch.setenv("TRUELANCER_AUTOMATED_DISCOVERY_ENABLED", "true")
+    monkeypatch.setenv("SCRAPING_PROVIDER", "scraperapi")
+    monkeypatch.setenv("SCRAPER_API_KEY", fake_api_key)
+    response = MagicMock()
+    response.status_code = 200
+    response.text = HTML_SAMPLE
+    mock_get.return_value = response
+
+    from src.platforms.truelancer_adapter import TruelancerAdapter
+
+    result = TruelancerAdapter().discover(
+        start_url="https://www.truelancer.com/freelance-jobs",
+        max_pages=1,
+        provider="scraperapi",
+        sleep_fn=lambda _: None,
+    )
+
+    assert len(result.projects) == 1
+    assert mock_get.call_count == 1
+    assert mock_get.call_args.kwargs["timeout"] == DEFAULT_TIMEOUT == 100
 
 
 @patch("src.scraperapi_provider.requests.get")

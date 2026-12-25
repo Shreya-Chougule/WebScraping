@@ -24,7 +24,7 @@ logger = logging.getLogger("scrapescout.scraperapi")
 
 SCRAPER_API_URL = "https://api.scraperapi.com/"
 # Allow the provider retry window plus network margin.
-DEFAULT_TIMEOUT = 80
+DEFAULT_TIMEOUT = 100
 
 
 class ScraperAPIError(Exception):

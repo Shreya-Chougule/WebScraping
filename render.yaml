@@ -54,6 +54,8 @@ services:
         value: "3"
       - key: QUALIFICATION_ATOMIC_RPC_ENABLED
         value: "true"
+      - key: MANUAL_QUALIFICATION_APPROVAL_ENABLED
+        value: "true"
       - key: INTAKE_PROMOTION_ENABLED
         value: "false"
       - key: AUTOMATIC_INITIAL_QUALIFICATION_ENABLED
