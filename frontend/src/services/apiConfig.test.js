@@ -1,6 +1,7 @@
 const {
   readEnvValue,
   resolveDevelopmentApiBase,
+  resolveDevelopmentPort,
   validateApiBaseUrl,
 } = require('../../scripts/apiConfig');
 
@@ -27,6 +28,16 @@ test('explicit ScrapeScout process override takes precedence for an isolated run
 
 test('development API target defaults to loopback only when no target is configured', () => {
   expect(resolveDevelopmentApiBase()).toBe('http://127.0.0.1:8000');
+});
+
+test('frontend development port defaults to 3012 and allows an explicit app-scoped override', () => {
+  expect(resolveDevelopmentPort()).toBe('3012');
+  expect(resolveDevelopmentPort('3013', '3000')).toBe('3013');
+  expect(resolveDevelopmentPort('', '3014')).toBe('3014');
+});
+
+test.each(['0', '65536', '3000/api', 'secret'])('rejects invalid frontend port %s', (value) => {
+  expect(() => resolveDevelopmentPort(value)).toThrow(/between 1 and 65535/);
 });
 
 test.each([

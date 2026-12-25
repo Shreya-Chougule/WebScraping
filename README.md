@@ -287,6 +287,7 @@ Use an isolated test environment and keep live external operations disabled.
 
 ## Project Documentation
 
+- [Practical User Guide](README/USER_GUIDE.md)
 - [Project Roadmap](README/PROJECT_ROADMAP.md)
 - [Technical Documentation](README/TECHNICAL_DOCUMENTATION.md)
 - [Requirement Analysis](README/REQUIREMENT_ANALYSIS.md)

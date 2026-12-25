@@ -436,14 +436,14 @@ class LocalIntentRouter:
             r"(?:\d[\d,]*(?:\.\d+)?|(?:USD|EUR|GBP|CAD|AUD|INR)\s+\d[\d,]*(?:\.\d+)?)\b",
             text, re.I,
         ))
+        # A broad "find/search projects" request is read-only by default.
+        # Provider retrieval consumes credits and persists new private intake,
+        # so it needs an explicit discovery verb, a concrete technology+budget
+        # filter, or a named configured source. A technology/category alone is
+        # not enough to infer an external fetch.
         discovery_has_filter = bool(discovery_filters.get("technology") and has_budget_filter) or bool(
-            re.search(r"\b(new|latest|recent|Truelancer)\b", text, re.I)
-        ) or bool(re.search(
-            r"\b(website|web\s+application|web\s+app|web\s+development|mobile\s+application|mobile\s+app|"
-            r"custom\s+software|software|saas|machine\s+learning|ai\s*/?\s*ml|ai\s+agent|ai\s+automation|chatbot|"
-            r"workflow\s+automation|business\s+process\s+automation|api\s+integration|system\s+integration|ui\s*/?\s*ux)\b",
-            text, re.I,
-        )) or bool(discovery_filters.get("technology") and not self._rank_status.search(text))
+            re.search(r"\bTruelancer\b", text, re.I)
+        )
         if self._discovery.search(text) and (
             self._explicit_discovery.search(text) or compound_workflow or discovery_has_filter
         ):

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { EmptyState, LoadingState, StatusBanner } from '../components/FeedbackStates';
 import useBusinessDataRefresh from '../hooks/useBusinessDataRefresh';
 import {
@@ -43,10 +43,70 @@ function qualificationRulesFor(configuration) {
   };
 }
 
-function PersistentQualifiedLeadsPage({ api, currentUser, onInspectProject }) {
+function parseDecision(value) {
+  if (value && typeof value === 'object') return value;
+  if (typeof value !== 'string' || !value.trim()) return null;
+  try {
+    const parsed = JSON.parse(value);
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch (_error) {
+    return null;
+  }
+}
+
+function qualificationEvidence(row, history) {
+  const fromHistory = (Array.isArray(history) ? history : [])
+    .map((item) => item?.after_state?.evaluation || item?.after_state?.decision || item?.evaluation || item?.decision)
+    .find((item) => item && typeof item === 'object');
+  const fromReason = parseDecision(row?.qualification_reason);
+  const decision = fromHistory || fromReason;
+  const criteria = decision?.criteria || decision?.qualification?.criteria || {};
+  const missing = Array.isArray(row?.missing_evidence)
+    ? row.missing_evidence
+    : Array.isArray(decision?.qualification?.missing_evidence)
+      ? decision.qualification.missing_evidence
+      : Object.entries(criteria).filter(([, item]) => item?.score == null).map(([name]) => name);
+  const reasons = Array.isArray(decision?.eligibility?.reasons) ? decision.eligibility.reasons : [];
+  return { decision, criteria, missing, reasons };
+}
+
+function QualificationEvidenceSections({ row, history = [] }) {
+  const { decision, criteria, missing, reasons } = qualificationEvidence(row, history);
+  const criterionNames = Object.keys(criteria);
+  return <div className="qualification-evidence-sections">
+    <section aria-label="Eligibility evidence">
+      <h4>Eligibility</h4>
+      <p>{row?.eligibility_status || decision?.eligibility?.status || 'Not evaluated'}</p>
+      {reasons.length > 0 && <ul>{reasons.map((reason, index) => <li key={`${index}-${String(reason).slice(0, 24)}`}>{String(reason)}</li>)}</ul>}
+    </section>
+    <section aria-label="Commercial qualification evidence">
+      <h4>Commercial evidence</h4>
+      {criterionNames.length > 0 ? <dl>
+        {criterionNames.map((name) => {
+          const item = criteria[name] || {};
+          const provenance = item.provenance || {};
+          return <div key={name}>
+            <dt>{name.replaceAll('_', ' ')}</dt>
+            <dd>{item.score == null ? 'Unknown' : `${item.score}/100`}
+              {item.rationale ? ` · ${item.rationale}` : ''}
+              {provenance.source_reference ? ` · Source: ${provenance.source_reference}` : ''}
+            </dd>
+          </div>;
+        })}
+      </dl> : <p>No criterion-level commercial evidence has been saved.</p>}
+      {missing.length > 0 && <p className="qualification-missing-evidence"><strong>Missing criteria:</strong> {missing.map((name) => name.replaceAll('_', ' ')).join(', ')}</p>}
+      {row?.qualification_score == null && row?.qualifying_status === 'approved' && <p>Commercial score: not calculated for this manual decision.</p>}
+      {row?.qualification_method === 'manual' && row?.manual_approval_reason && <p><strong>Manual approval rationale:</strong> {row.manual_approval_reason}</p>}
+      {!decision && typeof row?.qualification_reason === 'string' && !parseDecision(row.qualification_reason) && <p>{row.qualification_reason}</p>}
+    </section>
+  </div>;
+}
+
+function PersistentQualifiedLeadsPage({ api, currentUser, onInspectProject, onAskAssistant, onNavigateAssignments }) {
   const [rows, setRows] = useState([]);
   const [configuration, setConfiguration] = useState(null);
   const [configurationWriteAvailable, setConfigurationWriteAvailable] = useState(false);
+  const [manualApprovalAvailable, setManualApprovalAvailable] = useState(false);
   const [editingConfiguration, setEditingConfiguration] = useState(false);
   const [configurationDraft, setConfigurationDraft] = useState(DEFAULT_RULES);
   const [configurationEnabledDraft, setConfigurationEnabledDraft] = useState(false);
@@ -55,6 +115,8 @@ function PersistentQualifiedLeadsPage({ api, currentUser, onInspectProject }) {
   const [search, setSearch] = useState('');
   const [selected, setSelected] = useState(null);
   const [history, setHistory] = useState([]);
+  const [historyAssociationId, setHistoryAssociationId] = useState(null);
+  const [historyLoading, setHistoryLoading] = useState(false);
   const [missing, setMissing] = useState([]);
   const [criterion, setCriterion] = useState('');
   const [score, setScore] = useState('');
@@ -63,8 +125,16 @@ function PersistentQualifiedLeadsPage({ api, currentUser, onInspectProject }) {
   const [sourceReference, setSourceReference] = useState('');
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
+  const [batchProgress, setBatchProgress] = useState(null);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const [manualApprovalRow, setManualApprovalRow] = useState(null);
+  const [manualJustification, setManualJustification] = useState('');
+  const [manualConfirmed, setManualConfirmed] = useState(false);
+  const [manualApprovalKey, setManualApprovalKey] = useState('');
+  const [manualRequestStarted, setManualRequestStarted] = useState(false);
+  const batchKeyRef = useRef(null);
+  const batchCompletedRef = useRef(new Set());
 
   const refresh = useCallback(async () => {
     setLoading(true);
@@ -85,8 +155,10 @@ function PersistentQualifiedLeadsPage({ api, currentUser, onInspectProject }) {
         const result = await api.get('/platforms/qualification/config');
         setConfiguration(result?.configuration || null);
         setConfigurationWriteAvailable(result?.configuration_write_available === true);
+        setManualApprovalAvailable(result?.manual_approval_available === true);
       } catch (requestError) {
         setConfiguration(null);
+        setManualApprovalAvailable(false);
         setError(requestError?.message || 'Qualification configuration is unavailable.');
       }
     }
@@ -106,15 +178,19 @@ function PersistentQualifiedLeadsPage({ api, currentUser, onInspectProject }) {
     return !query || `${row.title || ''} ${row.description || ''} ${row.project_type || ''}`.toLowerCase().includes(query);
   }), [rows, filter, search]);
   const pendingCount = rows.filter((row) => row.qualifying_status === 'pending').length;
+  const selectedHistory = historyAssociationId === selected?.id ? history : [];
+  const modalHistory = historyAssociationId === manualApprovalRow?.id ? history : [];
 
-  const loadHistory = async (row) => {
+  const loadHistory = async (row, { preserveNotice = false } = {}) => {
     setSelected(row);
+    setHistoryLoading(true);
     setError('');
-    setNotice('');
+    if (!preserveNotice) setNotice('');
     try {
       const result = await api.get(`/platforms/associations/${encodeURIComponent(row.id)}/qualification/history`);
       const entries = Array.isArray(result?.items) ? result.items : [];
       setHistory(entries);
+      setHistoryAssociationId(row.id);
       const latestState = entries[0]?.after_state || {};
       const decision = entries[0]?.decision || entries[0]?.result || latestState.decision || latestState.evaluation || latestState || {};
       const criterionResults = decision?.qualification?.criteria || {};
@@ -125,9 +201,64 @@ function PersistentQualifiedLeadsPage({ api, currentUser, onInspectProject }) {
       setCriterion(unknown[0] || '');
     } catch (requestError) {
       setHistory([]);
+      setHistoryAssociationId(null);
       setMissing([]);
       setError(requestError?.message || 'Qualification history is unavailable.');
+    } finally {
+      setHistoryLoading(false);
     }
+  };
+
+  const openManualApproval = (row) => {
+    setManualApprovalRow(row);
+    setManualJustification('');
+    setManualConfirmed(false);
+    setManualRequestStarted(false);
+    setManualApprovalKey(window.crypto?.randomUUID?.()
+      || `manual-qualification-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+    setError('');
+    setNotice('');
+    loadHistory(row);
+  };
+
+  const approveManually = async (event) => {
+    event.preventDefault();
+    if (!manualApprovalRow || !manualApprovalAvailable || !manualConfirmed
+      || manualJustification.trim().length < 20 || !manualApprovalKey) return;
+    setBusy(true);
+    setManualRequestStarted(true);
+    setError('');
+    setNotice('');
+    let saved = null;
+    const reviewedRow = manualApprovalRow;
+    try {
+      const result = await api.post(
+        `/platforms/associations/${encodeURIComponent(reviewedRow.id)}/qualification/manual-approve`,
+        { justification: manualJustification.trim(), confirmed: true, idempotency_key: manualApprovalKey },
+      );
+      saved = result?.association;
+      if (result?.qualification_persisted !== true || saved?.qualifying_status !== 'approved'
+        || saved?.qualification_method !== 'manual' || saved?.qualification_score != null) {
+        throw new Error('The server did not confirm a score-free manual approval.');
+      }
+    } catch (requestError) {
+      setError(requestError?.message || 'Manual approval was not confirmed. The request key is retained so retrying is safe.');
+    } finally {
+      setBusy(false);
+    }
+    if (!saved) return;
+    setManualApprovalRow(null);
+    setFilter('approved');
+    setNotice('Manually Approved. The decision and rationale were saved to qualification history; no commercial score was created.');
+    window.dispatchEvent(new CustomEvent('scrapescout:business-data-updated', {
+      detail: { modules: ['projects', 'qualified', 'assignments', 'dashboard', 'notifications'] },
+    }));
+    try {
+      await refresh();
+    } catch (_refreshError) {
+      setError('Manual approval was saved, but the list could not refresh. Use Refresh to load the persisted result.');
+    }
+    await loadHistory({ ...reviewedRow, ...saved }, { preserveNotice: true });
   };
 
   const evaluate = async (row) => {
@@ -143,6 +274,74 @@ function PersistentQualifiedLeadsPage({ api, currentUser, onInspectProject }) {
     } catch (requestError) {
       setError(requestError?.message || 'Qualification evaluation was not completed.');
     } finally { setBusy(false); }
+  };
+
+  const evaluatePending = async () => {
+    const pendingRows = rows.filter((row) => row.qualifying_status === 'pending' && row.id);
+    const remaining = pendingRows.filter((row) => !batchCompletedRef.current.has(row.id));
+    if (!remaining.length) {
+      setNotice(pendingRows.length
+        ? 'All loaded pending opportunities have already been evaluated in this batch.'
+        : 'There are no loaded pending opportunities to evaluate.');
+      return;
+    }
+    if (!configuration?.enabled || currentUser?.role !== 'admin') return;
+    if (!batchKeyRef.current) {
+      batchKeyRef.current = window.crypto?.randomUUID?.()
+        || `qualification-batch-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    }
+
+    setBusy(true);
+    setError('');
+    setNotice('');
+    let persisted = 0;
+    let approved = 0;
+    let rejected = 0;
+    let pending = 0;
+    let failed = 0;
+    for (let index = 0; index < remaining.length; index += 1) {
+      const row = remaining[index];
+      setBatchProgress({ current: index + 1, total: remaining.length, title: row.title || 'Untitled opportunity' });
+      try {
+        const result = await api.post(
+          `/platforms/associations/${encodeURIComponent(row.id)}/qualification/evaluate`,
+          { idempotency_key: `qualification-batch-${batchKeyRef.current}:${row.id}` },
+        );
+        if (result?.qualification_persisted !== true) {
+          failed += 1;
+          continue;
+        }
+        persisted += 1;
+        batchCompletedRef.current.add(row.id);
+        const status = result?.evaluation?.qualification?.status
+          || result?.association?.qualifying_status;
+        if (status === 'approved') approved += 1;
+        else if (status === 'rejected') rejected += 1;
+        else pending += 1;
+      } catch (_requestError) {
+        // Keep this association out of the completed set. A retry in this view
+        // reuses the same idempotency key, so an uncertain response cannot
+        // create a second qualification history record.
+        failed += 1;
+      }
+    }
+    setBatchProgress(null);
+    try {
+      await refresh();
+    } catch (_refreshError) {
+      setError('Qualification requests finished, but the refreshed opportunity list could not be loaded. Use Refresh to check saved results.');
+    } finally {
+      setBusy(false);
+    }
+    const completedIds = pendingRows.filter((row) => batchCompletedRef.current.has(row.id));
+    if (completedIds.length === pendingRows.length) {
+      batchKeyRef.current = null;
+      batchCompletedRef.current = new Set();
+    }
+    setNotice(
+      `Persisted evaluations: ${persisted}. Outcomes: ${approved} approved, ${rejected} rejected, ${pending} pending review.`
+        + (failed ? ` ${failed} were not confirmed; choose Evaluate pending again to safely retry.` : ''),
+    );
   };
 
   const saveEvidence = async (event) => {
@@ -211,22 +410,27 @@ function PersistentQualifiedLeadsPage({ api, currentUser, onInspectProject }) {
   return <div className="page-stack" data-testid="persistent-qualified-leads">
     <section className="panel">
       <div className="panel-header"><div><h2 className="panel-title">Qualified Leads</h2><p className="muted-text">Organization-associated opportunities from persistent storage. Only approved records are assignment-ready.</p></div>
-        <button type="button" className="secondary-btn" onClick={refresh} disabled={loading || busy}>Refresh</button></div>
+        <div className="qualification-page-actions">
+          {admin && <button type="button" className="primary-btn" onClick={evaluatePending} disabled={loading || busy || !configuration?.enabled || pendingCount === 0}>{busy && batchProgress ? 'Evaluating…' : `Evaluate pending${pendingCount ? ` (${pendingCount})` : ''}`}</button>}
+          <button type="button" className="secondary-btn" onClick={refresh} disabled={loading || busy}>Refresh</button>
+        </div>
+      </div>
       <div className="filters-grid-advanced">
         <div className="form-group"><label htmlFor="qualified-status">Qualification status</label><select id="qualified-status" value={filter} onChange={(event) => setFilter(event.target.value)}><option value="approved">Approved</option><option value="pending">Pending review</option><option value="rejected">Rejected</option><option value="all">All</option></select></div>
         <div className="form-group"><label htmlFor="qualified-search">Search</label><input id="qualified-search" value={search} onChange={(event) => setSearch(event.target.value)} /></div>
       </div>
-      {admin && <section className="business-record" aria-label="Qualification criteria">
+      {admin && <section className="qualification-criteria-panel" aria-label="Qualification criteria">
         <div className="panel-header"><div><strong>Organization qualification criteria</strong>
           <p className="muted-text">{configuration?.enabled ? `Version ${configuration.version} is enabled.` : 'No enabled rubric is active. Opportunities remain pending until an Admin saves and enables a valid configuration.'}</p></div>
           {configurationWriteAvailable && <button type="button" className="secondary-btn" onClick={beginConfigurationEdit} disabled={editingConfiguration || savingConfiguration}>{configuration ? 'Edit criteria' : 'Configure criteria'}</button>}
         </div>
         {!configurationWriteAvailable && <p className="muted-text" role="status">Configuration writes are unavailable until the reviewed atomic qualification persistence gate is enabled.</p>}
+        {!manualApprovalAvailable && <p className="muted-text" role="status">Manual approval is unavailable until its reviewed database migration and runtime gate are active.</p>}
         {configuration && <>
-          <h4>Supported services</h4><ul>{(configuration.mandatory_eligibility_rules?.allowed_services || []).map((service) => <li key={service}>{QUALIFICATION_SERVICES.find(([key]) => key === service)?.[1] || service}</li>)}</ul>
+          <h4>Supported services</h4><ul className="qualification-service-list">{(configuration.mandatory_eligibility_rules?.allowed_services || []).map((service) => <li key={service}>{QUALIFICATION_SERVICES.find(([key]) => key === service)?.[1] || service}</li>)}</ul>
           <p>Minimum score: {configuration.mandatory_eligibility_rules?.minimum_qualification_score ?? 'not configured'}/100 · Minimum description: {configuration.mandatory_eligibility_rules?.minimum_description_chars ?? 'not configured'} characters · Expired projects: rejected</p>
           <p>Priority bands: High {configuration.mandatory_eligibility_rules?.priority_bands?.high ?? '—'}+, Medium {configuration.mandatory_eligibility_rules?.priority_bands?.medium ?? '—'}+, Low {configuration.mandatory_eligibility_rules?.priority_bands?.low ?? '—'}+</p>
-          <h4>Commercial scoring weights</h4><ul>{Object.entries(configuration.commercial_scoring_weights || {}).map(([name, weight]) => <li key={name}>{name.replaceAll('_', ' ')}: {weight} points</li>)}</ul>
+          <h4>Commercial scoring weights</h4><dl className="qualification-weight-grid">{Object.entries(configuration.commercial_scoring_weights || {}).map(([name, weight]) => <div key={name}><dt>{name.replaceAll('_', ' ')}</dt><dd>{weight} points</dd></div>)}</dl>
         </>}
         {editingConfiguration && <form onSubmit={saveConfiguration} aria-label="Edit qualification criteria">
           <fieldset><legend>Services evaluated for this organization</legend>
@@ -244,6 +448,7 @@ function PersistentQualifiedLeadsPage({ api, currentUser, onInspectProject }) {
         </form>}
       </section>}
       <StatusBanner type="error" message={error} /><StatusBanner type="success" message={notice} />
+      {batchProgress && <p className="qualification-batch-progress" role="status" aria-live="polite">Evaluating {batchProgress.current} of {batchProgress.total}: {batchProgress.title}</p>}
       {loading ? <LoadingState message="Loading organization opportunities..." /> : visible.length === 0 ? <EmptyState
         message={search.trim()
           ? 'No opportunities match your search in this status.'
@@ -258,14 +463,27 @@ function PersistentQualifiedLeadsPage({ api, currentUser, onInspectProject }) {
                   : 'No organization opportunities are available yet.'}
         actionLabel={search.trim() ? 'Clear search' : filter === 'approved' && pendingCount > 0 ? 'Review pending opportunities' : undefined}
         onAction={search.trim() ? () => setSearch('') : filter === 'approved' && pendingCount > 0 ? () => setFilter('pending') : undefined}
-      /> : <div className="business-record-list">{visible.map((row) => <article className="business-record" key={row.id}>
-        <div><strong>{row.title || 'Untitled opportunity'}</strong><p className="muted-text">{row.eligibility_status || 'eligibility not evaluated'} · {row.qualifying_status || 'pending'} · {row.qualification_score == null ? 'score unavailable' : `${row.qualification_score}/100`} · config {row.qualification_config_version || '—'}</p><p>{row.qualification_reason || 'No qualification explanation is available yet.'}</p></div>
-        <div className="business-module-actions"><button type="button" className="secondary-btn" onClick={() => onInspectProject?.(row)}>Details</button><button type="button" className="secondary-btn" onClick={() => loadHistory(row)}>History</button>{admin && <button type="button" className="primary-btn" disabled={busy || !configuration?.enabled} onClick={() => evaluate(row)}>Evaluate</button>}</div>
+      /> : <div className="business-record-list qualification-lead-list">{visible.map((row) => <article className="business-record qualification-lead-row" key={row.id}>
+        <div className="qualification-lead-summary">
+          <strong>{row.title || "Untitled opportunity"}</strong>
+          <p className="muted-text">Eligibility: {row.eligibility_status || "not evaluated"} | Qualification: {row.qualification_method === "manual" && row.qualifying_status === "approved" ? "Manually Approved" : row.qualifying_status || "pending"} | Score: {row.qualification_score == null ? "unavailable" : `${row.qualification_score}/100`} | Config: {row.qualification_config_version || "not applicable"}</p>
+          <QualificationEvidenceSections row={row} history={historyAssociationId === row.id ? history : []} />
+          {row.qualification_method === "manual" && row.manual_approved_at && <p className="muted-text">Reviewed {new Date(row.manual_approved_at).toLocaleString()} | Reviewer {row.manual_approved_by === currentUser?.id ? (currentUser?.full_name || currentUser?.email || "You") : "Organization Admin"}</p>}
+        </div>
+        <div className="qualification-lead-actions">
+          <button type="button" className="secondary-btn" onClick={() => onInspectProject?.(row)}>Details</button>
+          <button type="button" className="secondary-btn" onClick={() => loadHistory(row)}>History</button>
+          {currentUser?.role !== "viewer" && <button type="button" className="secondary-btn" onClick={() => onAskAssistant?.(`Evaluate the opportunity "${row.title || row.id}" against the enabled organization criteria. Use only verified evidence, persist through the authorized qualification service, and explain the saved score, missing evidence, and next step.`)}>Ask AI</button>}
+          {admin && row.eligibility_status === "eligible" && row.qualifying_status === "pending" && (row.workflow_status || "open") === "open" && manualApprovalAvailable && <button type="button" className="secondary-btn" disabled={busy || Boolean(row.deadline && !Number.isNaN(Date.parse(row.deadline)) && Date.parse(row.deadline) <= Date.now())} onClick={() => openManualApproval(row)}>Approve manually</button>}
+          {admin && <button type="button" className="primary-btn" disabled={busy || !configuration?.enabled} onClick={() => evaluate(row)}>Evaluate</button>}
+          {row.qualification_method === "manual" && row.qualifying_status === "approved" && <button type="button" className="secondary-btn" onClick={() => onNavigateAssignments?.()}>Team Assignments</button>}
+        </div>
       </article>)}</div>}
     </section>
     {admin && selected && <section className="panel" aria-label="Qualification evidence review">
       <h3>Evidence review · {selected.title || selected.id}</h3>
       <p className="muted-text">Manual evidence is limited to currently unknown criteria, requires a cited source and rationale, and is recorded with the authenticated reviewer. It cannot override eligibility.</p>
+      <QualificationEvidenceSections row={selected} history={selectedHistory} />
       {missing.length > 0 ? <form onSubmit={saveEvidence} className="business-module-actions">
         <div className="form-group"><label htmlFor="evidence-criterion">Unknown criterion</label><select id="evidence-criterion" value={criterion} onChange={(event) => setCriterion(event.target.value)}>{missing.map((name) => <option key={name} value={name}>{name}</option>)}</select></div>
         <div className="form-group"><label htmlFor="evidence-score">Evidence score (0–100)</label><input id="evidence-score" type="number" min="0" max="100" step="1" required value={score} onChange={(event) => setScore(event.target.value)} /></div>
@@ -274,8 +492,24 @@ function PersistentQualifiedLeadsPage({ api, currentUser, onInspectProject }) {
         <div className="form-group"><label htmlFor="evidence-source-reference">Source reference</label><input id="evidence-source-reference" minLength="3" maxLength="300" required value={sourceReference} onChange={(event) => setSourceReference(event.target.value)} /></div>
         <button type="submit" className="primary-btn" disabled={busy || !configuration?.enabled || !rationale.trim() || !sourceReference.trim()}>{busy ? 'Saving…' : 'Record evidence'}</button>
       </form> : <p role="status">No unknown criterion is available for manual completion. Evaluate the opportunity first.</p>}
-      <h4>Evaluation history</h4>{history.length ? <ol>{history.map((item, index) => <li key={item.id || `${item.created_at}-${index}`}>{item.created_at || 'Recorded'} · {item.qualification_status || item.decision?.qualification?.status || 'evaluation'} · config {item.config_version || item.configuration_version || '—'}</li>)}</ol> : <p className="muted-text">Load history to review persisted decisions.</p>}
+      <h4>Evaluation history</h4>{historyLoading && historyAssociationId !== selected.id ? <p role="status">Loading saved history...</p> : history.length ? <ol className="qualification-history-list">{history.map((item, index) => {
+        const savedState = item.after_state || {};
+        const manual = savedState.qualification_method === "manual";
+        return <li key={item.id || `${item.created_at}-${index}`}><strong>{manual ? "Manually Approved" : item.action || "Qualification event"}</strong><span>{item.created_at ? new Date(item.created_at).toLocaleString() : "Recorded"}</span><span>Reviewer: {item.actor_id === currentUser?.id ? (currentUser?.full_name || currentUser?.email || "You") : "Organization Admin"}</span>{manual && savedState.manual_approval_reason && <p>Rationale: {savedState.manual_approval_reason}</p>}<span>Score: {savedState.qualification_score == null ? "not calculated" : `${savedState.qualification_score}/100`}</span></li>;
+      })}</ol> : <p className="muted-text">Load history to review persisted decisions.</p>}
     </section>}
+    {admin && manualApprovalRow && <div className="qualification-modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !busy) setManualApprovalRow(null); }}>
+      <section className="qualification-manual-modal" role="dialog" aria-modal="true" aria-labelledby="manual-approval-title">
+        <div className="panel-header"><div><h2 id="manual-approval-title">Approve manually</h2><p className="muted-text">This records a human decision and does not create a commercial score.</p></div><button type="button" className="secondary-btn" onClick={() => setManualApprovalRow(null)} disabled={busy}>Cancel</button></div>
+        <div className="qualification-manual-project"><h3>{manualApprovalRow.title || "Untitled opportunity"}</h3><p>{manualApprovalRow.description || "No project description was recorded."}</p><dl><div><dt>Budget</dt><dd>{manualApprovalRow.budget ? `${manualApprovalRow.budget} ${manualApprovalRow.currency || ""}`.trim() : "Not specified"}</dd></div><div><dt>Technologies</dt><dd>{Array.isArray(manualApprovalRow.required_technologies) && manualApprovalRow.required_technologies.length ? manualApprovalRow.required_technologies.join(", ") : "Not specified"}</dd></div><div><dt>Deadline</dt><dd>{manualApprovalRow.deadline || "Not specified"}</dd></div><div><dt>Eligibility</dt><dd>{manualApprovalRow.eligibility_status || "Not evaluated"}</dd></div></dl></div>
+        <div className="qualification-manual-evidence"><h3>Existing evidence and missing criteria</h3>{historyLoading && historyAssociationId !== manualApprovalRow.id ? <p role="status">Loading saved evidence...</p> : <QualificationEvidenceSections row={manualApprovalRow} history={modalHistory} />}</div>
+        <form onSubmit={approveManually}>
+          <div className="form-group"><label htmlFor="manual-approval-justification">Business justification (20-2000 characters)</label><textarea id="manual-approval-justification" minLength={20} maxLength={2000} required disabled={manualRequestStarted} value={manualJustification} onChange={(event) => setManualJustification(event.target.value)} placeholder="Explain why this eligible opportunity should proceed despite missing commercial evidence." /></div>
+          <label className="checkbox-row"><input type="checkbox" checked={manualConfirmed} disabled={manualRequestStarted} onChange={(event) => setManualConfirmed(event.target.checked)} />I confirm this eligible, open opportunity should be approved manually. Its commercial score will remain unavailable.</label>
+          <div className="business-module-actions"><button type="submit" className="primary-btn" disabled={busy || !manualApprovalAvailable || !manualConfirmed || manualJustification.trim().length < 20}>{busy ? "Saving approval..." : manualRequestStarted ? "Retry approval" : "Confirm approval"}</button><button type="button" className="secondary-btn" onClick={() => setManualApprovalRow(null)} disabled={busy}>Cancel</button></div>
+        </form>
+      </section>
+    </div>}
   </div>;
 }
 
@@ -648,7 +882,7 @@ function DemoQualifiedLeadsPage({
 
 export default function QualifiedLeadsPage(props) {
   if (props.demoMode === false) {
-    return <PersistentQualifiedLeadsPage api={props.api} currentUser={props.currentUser} onInspectProject={props.onInspectProject} />;
+    return <PersistentQualifiedLeadsPage api={props.api} currentUser={props.currentUser} onInspectProject={props.onInspectProject} onAskAssistant={props.onAskAssistant} onNavigateAssignments={props.onNavigateAssignments} />;
   }
   return <DemoQualifiedLeadsPage {...props} />;
 }

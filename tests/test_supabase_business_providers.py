@@ -65,3 +65,29 @@ def test_qualified_provider_rejects_a_different_trusted_context():
         pass
     else:
         raise AssertionError("provider accepted a different organization context")
+
+
+def test_manually_approved_opportunity_remains_assignment_eligible_without_a_score():
+    context = TrustedBusinessContext(
+        user_id="admin-1", organization_id="org-1", membership_id="membership-1",
+        role="admin", team_ids=frozenset(), organization_team_ids=frozenset(),
+    )
+    repository = _OpportunityRepository(context.organization_id)
+    repository.associations.append({
+        "id": "assoc-manual", "organization_id": context.organization_id,
+        "canonical_project_id": "canonical-manual", "eligibility_status": "eligible",
+        "qualifying_status": "approved", "qualification_score": None,
+        "qualification_method": "manual",
+    })
+    source = SupabaseQualifiedOpportunitySource(repository, context)
+    provider = ContextualQualifiedOpportunityProvider(
+        context=context, association_reader=source, details_reader=source,
+    )
+
+    manual = provider.get_opportunity("assoc-manual")
+
+    assert manual is not None
+    assert manual.qualifying_status == "approved"
+    assert manual.is_qualified is True
+    assert manual.commercial_fit_score is None
+    assert manual.can_be_assigned is True

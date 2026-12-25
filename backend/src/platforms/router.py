@@ -74,6 +74,14 @@ _platform_client = None
 _automated_discovery_lock = AUTOMATED_DISCOVERY_LOCK
 
 
+class ManualQualificationApprovalRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    justification: str = Field(min_length=20, max_length=2000)
+    confirmed: bool = Field(strict=True)
+    idempotency_key: str = Field(min_length=8, max_length=128)
+
+
 def configure_platform_client(client) -> None:
     """Provide the configured Supabase client without creating local fallbacks."""
     global _platform_client
@@ -364,6 +372,11 @@ def _tenant_opportunities(current_user, repository, runtime=None, *, qualifying_
             "qualification_score": association.get("qualification_score"),
             "qualification_reason": association.get("qualification_reason"),
             "qualification_config_version": association.get("qualification_config_version"),
+            "qualification_method": association.get("qualification_method", "automated"),
+            "manual_approval_reason": association.get("manual_approval_reason"),
+            "manual_approved_by": association.get("manual_approved_by"),
+            "manual_approved_at": association.get("manual_approved_at"),
+            "workflow_status": association.get("workflow_status", "open"),
             "created_at": association.get("created_at"),
             "updated_at": association.get("updated_at"),
             "is_duplicate": False,
@@ -971,6 +984,10 @@ def get_qualification_configuration(
             "configuration_write_available": (
                 os.getenv("QUALIFICATION_ATOMIC_RPC_ENABLED", "false").strip().lower() == "true"
             ),
+            "manual_approval_available": (
+                os.getenv("QUALIFICATION_ATOMIC_RPC_ENABLED", "false").strip().lower() == "true"
+                and os.getenv("MANUAL_QUALIFICATION_APPROVAL_ENABLED", "false").strip().lower() == "true"
+            ),
         }
     except OpportunityRepositoryError as exc:
         raise _platform_data_unavailable() from exc
@@ -1071,6 +1088,84 @@ def evaluate_linked_opportunity(
     except (OpportunityRepositoryError, ValueError, KeyError, TypeError) as exc:
         raise _platform_data_unavailable() from exc
     return {"association": row, "evaluation": decision, "qualification_persisted": valid_config is not None}
+
+
+@router.post("/associations/{association_id}/qualification/manual-approve")
+def manually_approve_linked_opportunity(
+    association_id: str,
+    payload: ManualQualificationApprovalRequest,
+    current_user: CurrentUser = Depends(require_authenticated),
+    opportunity_repository: TrustedSupabaseOpportunityRepository = Depends(get_platform_opportunity_repository),
+):
+    """Persist an explicit Admin approval while leaving the score unknown."""
+    organization_id, actor_id = _require_platform_admin(current_user)
+    if os.getenv("QUALIFICATION_ATOMIC_RPC_ENABLED", "false").strip().lower() != "true":
+        raise HTTPException(status_code=503, detail="Atomic qualification persistence is not enabled.")
+    if os.getenv("MANUAL_QUALIFICATION_APPROVAL_ENABLED", "false").strip().lower() != "true":
+        raise HTTPException(status_code=503, detail="Manual qualification approval is not enabled for this runtime.")
+    try:
+        association_uuid = str(uuid.UUID(association_id))
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise HTTPException(status_code=422, detail="A valid opportunity identifier is required.") from exc
+    _validate_idempotency_key(payload.idempotency_key)
+    if payload.confirmed is not True:
+        raise HTTPException(status_code=422, detail="Confirm the manual approval before submitting it.")
+    if len(payload.justification.strip()) < 20:
+        raise HTTPException(status_code=422, detail="Enter a business justification of at least 20 characters.")
+
+    try:
+        association = opportunity_repository.get_association(association_uuid)
+        if association is None:
+            raise HTTPException(status_code=404, detail="Organization opportunity was not found.")
+        # Let the RPC resolve an exact replay of a prior manual decision before
+        # requiring the association to remain pending. This is essential when
+        # the first response was lost after the atomic commit.
+        is_manual_replay_candidate = (
+            association.get("qualifying_status") == "approved"
+            and association.get("qualification_method") == "manual"
+        )
+        if not is_manual_replay_candidate:
+            if association.get("eligibility_status") != "eligible":
+                raise HTTPException(status_code=409, detail="Only eligible opportunities can be manually approved.")
+            if association.get("qualifying_status") != "pending":
+                raise HTTPException(status_code=409, detail="Only pending opportunities can be manually approved.")
+            if association.get("workflow_status", "open") != "open":
+                raise HTTPException(status_code=409, detail="Only open opportunities can be manually approved.")
+            projects = opportunity_repository.get_canonical_projects([str(association["canonical_project_id"])])
+            if not projects:
+                raise HTTPException(status_code=404, detail="Canonical opportunity was not found.")
+            deadline_value = projects[0].get("deadline")
+            if deadline_value:
+                parsed_deadline = datetime.fromisoformat(str(deadline_value).replace("Z", "+00:00"))
+                if parsed_deadline.tzinfo is None:
+                    parsed_deadline = parsed_deadline.replace(tzinfo=timezone.utc)
+                if parsed_deadline <= datetime.now(timezone.utc):
+                    raise HTTPException(status_code=409, detail="Expired opportunities cannot be manually approved.")
+        row = opportunity_repository.manually_approve_opportunity(
+            association_id=association_uuid,
+            justification=payload.justification.strip(),
+            confirmed=payload.confirmed,
+            idempotency_key=payload.idempotency_key,
+        )
+    except HTTPException:
+        raise
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail="An active organization Admin membership is required.") from exc
+    except OpportunityConflictError as exc:
+        raise HTTPException(status_code=409, detail="The opportunity changed or this approval request conflicts with an earlier decision. Refresh and review its current status.") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="The manual approval details are invalid.") from exc
+    except OpportunityRepositoryError as exc:
+        raise _platform_data_unavailable() from exc
+
+    return {
+        "association": row,
+        "qualification_persisted": True,
+        "decision_source": "admin_manual_approval",
+        "commercial_score_status": "not_scored",
+        "reviewer_id": actor_id,
+        "organization_id": organization_id,
+    }
 
 
 @router.post("/associations/{association_id}/qualification/evidence")

@@ -32,6 +32,7 @@ from .models import (
     AutomationSettings,
     AutomationSettingsUpdate,
     CommunicationChannel,
+    CommunicationDeliveryReadiness,
     CommunicationMode,
     ContactCreate,
     ContactListResponse,
@@ -109,6 +110,10 @@ class DailyLimitExceededError(CommunicationError):
     """Raised when outbound sends reach the configured daily sending limit."""
 
 
+class CommunicationDispatchDisabledError(CommunicationError):
+    """Raised when the provider or server-level dispatch gate is disabled."""
+
+
 class DeliveryProviderError(CommunicationError):
     """Sanitized delivery adapter failure; provider payloads are never exposed."""
 
@@ -180,6 +185,45 @@ class CommunicationService:
         if self.context is not None and getattr(follow_up_service, "repository", None) is not self.repository:
             raise BusinessAuthorizationError("Follow-up service must share the communication repository.")
         self.follow_up_service = follow_up_service
+
+    def delivery_readiness(self) -> CommunicationDeliveryReadiness:
+        """Return safe, organization-scoped communication capability status."""
+        settings = self.repository.get_automation_settings()
+        adapter = self.delivery_adapters.get(CommunicationChannel.EMAIL)
+        provider_configured = adapter is not None and not isinstance(adapter, MockEmailDeliveryAdapter)
+        channel_permitted = CommunicationChannel.EMAIL in settings.permitted_channels
+        dispatch_enabled = bool(self.external_dispatch_enabled)
+        paused = bool(settings.global_paused)
+        reviewed_available = provider_configured and dispatch_enabled and channel_permitted and not paused
+        automatic = bool(
+            reviewed_available
+            and settings.communication_mode == CommunicationMode.AUTOMATIC
+            and settings.automatic_sending_enabled
+        )
+        if not provider_configured:
+            status, message = "provider_missing", "Email delivery is not configured for this server. Drafts can still be prepared."
+        elif not dispatch_enabled:
+            status, message = "dispatch_disabled", "External email delivery is disabled by the server policy. Drafts remain available."
+        elif paused:
+            status, message = "paused", "Email delivery is paused for this organization."
+        elif not channel_permitted:
+            status, message = "channel_restricted", "Email is not an allowed communication channel for this organization."
+        elif automatic:
+            status, message = "ready", "Automatic email delivery is available under the current organization policy."
+        else:
+            status, message = "ready", "An authorized Admin can review and explicitly send an eligible email draft."
+        return CommunicationDeliveryReadiness(
+            provider_configured=provider_configured,
+            external_dispatch_enabled=dispatch_enabled,
+            email_channel_permitted=channel_permitted,
+            organization_automatic_mode=settings.communication_mode == CommunicationMode.AUTOMATIC
+                and settings.automatic_sending_enabled,
+            global_paused=paused,
+            reviewed_admin_send_available=reviewed_available,
+            automatic_email_available=automatic,
+            status=status,
+            message=message,
+        )
 
     def _actor(self, actor_user_id: Optional[str]) -> Optional[str]:
         return trusted_actor(self.context, actor_user_id)
@@ -594,6 +638,8 @@ class CommunicationService:
         body: str,
         mark_manual_sent: bool,
         idempotency_key: Optional[str] = None,
+        draft_only: bool = False,
+        approved_manual_dispatch: bool = False,
     ) -> Tuple[DeliveryStatus, Optional[str], bool, Optional[str], Optional[datetime]]:
         settings = self.repository.get_automation_settings()
         override = self.repository.get_opportunity_override(project_id)
@@ -606,6 +652,17 @@ class CommunicationService:
         if channel not in permitted_channels:
             raise ChannelNotPermittedError(
                 f"Channel '{channel.value}' is not permitted for outreach."
+            )
+
+        # Draft creation is a separate operation from dispatch. This branch
+        # runs before provider/policy checks and can never contact an adapter.
+        if draft_only:
+            return (
+                DeliveryStatus.MANUAL_PENDING,
+                None,
+                True,
+                "Saved for human review. No message was sent.",
+                None,
             )
 
         now = datetime.now(timezone.utc)
@@ -637,7 +694,7 @@ class CommunicationService:
             if override is not None and override.mode_override is not None
             else settings.communication_mode
         )
-        if (
+        if not approved_manual_dispatch and (
             effective_mode != CommunicationMode.AUTOMATIC
             or not settings.automatic_sending_enabled
         ):
@@ -812,6 +869,10 @@ class CommunicationService:
         """
         actor_user_id = self._actor(actor_user_id)
         self._authorize_project(project_id, mutation=True)
+        if payload.draft_only and payload.mark_manual_sent:
+            raise InvalidCommunicationRequestError(
+                "A draft cannot also be marked as manually sent."
+            )
         with self._lock:
             opp = self.opportunity_provider.get_opportunity(
                 association_id_from_legacy_project_field(project_id)
@@ -890,6 +951,7 @@ class CommunicationService:
                 body=rendered_body,
                 mark_manual_sent=payload.mark_manual_sent,
                 idempotency_key=payload.idempotency_key,
+                draft_only=payload.draft_only,
             )
 
             now = datetime.now(timezone.utc)
@@ -975,6 +1037,7 @@ class CommunicationService:
         payload: SendMessageRequest,
         *,
         actor_user_id: Optional[str] = None,
+        approved_manual_dispatch: bool = False,
     ) -> OutreachResponse:
         """Send an outbound follow-on message or log a manual client message."""
         actor_user_id = self._actor(actor_user_id)
@@ -1002,6 +1065,20 @@ class CommunicationService:
                     payload.channel or conversation.channel,
                 )
                 if existing_msg is not None:
+                    if (
+                        existing_msg.conversation_id != conversation.id
+                        or existing_msg.direction != MessageDirection.OUTBOUND
+                        or existing_msg.channel != (payload.channel or conversation.channel)
+                        or existing_msg.message_kind != payload.message_kind
+                        or (payload.template_id is not None and existing_msg.template_id != payload.template_id)
+                        or (payload.template_id is None and (
+                            existing_msg.subject != payload.subject
+                            or existing_msg.body != (payload.body or "").strip()
+                        ))
+                    ):
+                        raise InvalidCommunicationRequestError(
+                            "This request identifier was already used for different message content."
+                        )
                     return OutreachResponse(
                         conversation=conversation,
                         message=existing_msg,
@@ -1064,6 +1141,7 @@ class CommunicationService:
                 body=rendered_body,
                 mark_manual_sent=payload.mark_manual_sent,
                 idempotency_key=payload.idempotency_key,
+                approved_manual_dispatch=approved_manual_dispatch,
             )
 
             now = datetime.now(timezone.utc)
@@ -1109,6 +1187,10 @@ class CommunicationService:
                 conversation.model_copy(
                     update={
                         "status": next_status,
+                        "initial_outreach_sent": (
+                            conversation.initial_outreach_sent
+                            or (dispatched and payload.message_kind == MessageKind.INTRODUCTION)
+                        ),
                         "last_outbound_at": sent_at or conversation.last_outbound_at,
                         "updated_at": now,
                     }
@@ -1118,6 +1200,86 @@ class CommunicationService:
                 conversation=updated_conv,
                 message=message,
                 idempotent_replay=False,
+            )
+
+    def dispatch_reviewed_email_draft(
+        self,
+        conversation_id: str,
+        draft_message_id: str,
+        *,
+        confirmed: bool,
+        idempotency_key: str,
+        actor_user_id: Optional[str] = None,
+    ) -> OutreachResponse:
+        """Explicit Admin dispatch of one saved email draft, with stable replay protection."""
+        actor_user_id = self._actor(actor_user_id)
+        if not confirmed:
+            raise InvalidCommunicationRequestError("Explicit confirmation is required before email dispatch.")
+        if not idempotency_key or len(idempotency_key) < 16:
+            raise InvalidCommunicationRequestError("A valid idempotency key is required for email dispatch.")
+        if self.context is not None and self.context.role != "admin":
+            raise BusinessAuthorizationError("Only an organization Admin can authorize external email dispatch.")
+        if not self.external_dispatch_enabled:
+            raise CommunicationDispatchDisabledError("External email delivery is disabled or its provider is unavailable.")
+
+        with self._lock:
+            conversation = self.repository.get_conversation(conversation_id)
+            if conversation is None:
+                raise ConversationNotFoundError("The conversation is unavailable.")
+            self._authorize_conversation(conversation, mutation=True)
+            if conversation.channel != CommunicationChannel.EMAIL:
+                raise InvalidCommunicationRequestError("Only an email conversation can be dispatched through email delivery.")
+            messages = self.repository.list_messages(conversation.id)
+            draft = next((row for row in messages if row.id == draft_message_id), None)
+            if draft is None or draft.direction != MessageDirection.OUTBOUND:
+                raise InvalidCommunicationRequestError("The selected email draft is unavailable in this conversation.")
+
+            # A replay with a changed client key still resolves to the first
+            # confirmed provider outcome for this exact draft.
+            prior_dispatch = next((row for row in messages
+                if row.direction == MessageDirection.OUTBOUND
+                and row.context.get("source_draft_id") == draft.id
+                and row.delivery_status in {DeliveryStatus.SENT, DeliveryStatus.DELIVERED}
+            ), None)
+            if prior_dispatch is not None:
+                return OutreachResponse(conversation=conversation, message=prior_dispatch, idempotent_replay=True)
+            if draft.channel != CommunicationChannel.EMAIL:
+                raise InvalidCommunicationRequestError("Only a saved email draft can be dispatched.")
+            if draft.delivery_status not in {DeliveryStatus.DRAFT, DeliveryStatus.MANUAL_PENDING} or draft.sent_at is not None or draft.external_message_id:
+                raise InvalidCommunicationRequestError("Only an unsent saved email draft can be dispatched.")
+            if not draft.subject or not draft.subject.strip() or not draft.body or not draft.body.strip():
+                raise InvalidCommunicationRequestError("The draft needs a subject and message before dispatch.")
+
+            contact = self.repository.get_contact(conversation.contact_id)
+            if contact is None:
+                raise ContactNotFoundError("The authorized communication contact is unavailable.")
+            if contact.opted_out or conversation.status == ConversationStatus.OPTED_OUT:
+                raise ContactOptedOutError("This contact has opted out of communication.")
+            if not contact.email or not contact.is_verified:
+                raise InvalidCommunicationRequestError("A verified recipient email is required before dispatch.")
+            readiness = self.delivery_readiness()
+            if not readiness.email_channel_permitted:
+                raise ChannelNotPermittedError("Email is not an allowed channel for this organization.")
+            if readiness.global_paused:
+                raise AutomationPausedError("Email delivery is paused for this organization.")
+
+            # Stable per-draft key prevents another send even if a UI retries
+            # with a new request key after a timeout.
+            stable_key = "reviewed-email-draft:" + uuid.uuid5(
+                uuid.NAMESPACE_URL, f"{self.bound_organization_id or 'test'}:{draft.id}"
+            ).hex
+            payload = SendMessageRequest(
+                channel=CommunicationChannel.EMAIL,
+                message_kind=draft.message_kind,
+                subject=draft.subject,
+                body=draft.body,
+                context={**dict(draft.context), "source_draft_id": draft.id},
+                idempotency_key=stable_key,
+                mark_manual_sent=False,
+            )
+            return self.send_conversation_message(
+                conversation.id, payload, actor_user_id=actor_user_id,
+                approved_manual_dispatch=True,
             )
 
     def record_inbound_reply(

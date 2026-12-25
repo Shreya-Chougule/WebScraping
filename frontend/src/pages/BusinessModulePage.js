@@ -22,7 +22,7 @@ function asArray(data, key) {
   return data[key];
 }
 
-export default function BusinessModulePage({ module, api, currentUser, demoMode }) {
+export default function BusinessModulePage({ module, api, currentUser, demoMode, onAskAssistant }) {
   const config = CONFIG[module];
   const [sections, setSections] = useState({});
   const [loading, setLoading] = useState(true);
@@ -40,7 +40,9 @@ export default function BusinessModulePage({ module, api, currentUser, demoMode 
   const [pipelineStages, setPipelineStages] = useState([]);
   const [pipelineStageOrder, setPipelineStageOrder] = useState([]);
   const [pipelineStagesError, setPipelineStagesError] = useState('');
+  const [deliveryReadiness, setDeliveryReadiness] = useState(null);
   const sourceLoadKey = useRef('');
+  const draftRequestKey = useRef(null);
 
   const refresh = useCallback(async () => {
     if (!config) return;
@@ -61,6 +63,10 @@ export default function BusinessModulePage({ module, api, currentUser, demoMode 
       } catch {
         setEligibleProjects([]);
       }
+    }
+    if (module === 'communications') {
+      try { setDeliveryReadiness(await api.get('/communications/delivery-status')); }
+      catch { setDeliveryReadiness(null); }
     }
     if (module === 'deals' && currentUser?.role === 'admin') {
       try {
@@ -201,15 +207,89 @@ export default function BusinessModulePage({ module, api, currentUser, demoMode 
   const proposalDealId = fields.dealId || (selected && sections.Deals?.records.some((item) => item.id === selected.id) ? selected.id : '') || (demoMode ? sections.Deals?.records[0]?.id || '' : '');
   const projectContacts = (sections.Contacts?.records || []).filter((contact) => !projectId || contact.project_id === projectId);
   const contactId = fields.contactId || (demoMode ? projectContacts[0]?.id || sections.Contacts?.records[0]?.id || '' : '');
+  const activeEmailTemplates = (sections.Templates?.records || []).filter((template) => template.is_active !== false && (!template.channel || template.channel === 'email') && (!template.template_type || template.template_type === 'introduction'));
+  const selectedEmailTemplate = activeEmailTemplates.find((template) => template.id === fields.templateId) || null;
+  const selectedContact = projectContacts.find((contact) => contact.id === contactId) || null;
+  const selectedProject = eligibleProjects.find((project) => project.id === projectId) || null;
+  const selectedDeal = dealRecords.find((deal) => deal.id === proposalDealId) || null;
+  const selectedProposal = sections.Proposals?.records.find((proposal) => proposal.id === selectedId) || null;
+  const assistantPrompt = (() => {
+    if (demoMode) return '';
+    if (module === 'knowledge' && selected) {
+      return `Answer my question about the selected approved Knowledge Base document, "${selected.title || selected.name || 'selected document'}", using authorized local retrieval only. Do not send document contents externally.`;
+    }
+    if (module === 'communications' && selectedProject) {
+      return `Prepare a personalized outreach draft for "${selectedProject.title || selectedProject.id}" using verified authorized contact details and project requirements. Save a draft only; do not send a message.`;
+    }
+    if (module === 'followups' && selectedProject) {
+      return `Review the authorized communication and follow-up status for "${selectedProject.title || selectedProject.id}". Report the permitted next action and stop conditions; do not send anything.`;
+    }
+    if (module === 'deals' && selected) {
+      return `Summarize the saved deal "${selected.title || selected.id}" and recommend its next internal action from recorded evidence. Do not make a commercial commitment or close it.`;
+    }
+    if (module === 'proposals' && (selectedProposal || selectedDeal)) {
+      const record = selectedProposal || selectedDeal;
+      return `Review the saved proposal or deal "${record.title || record.id}" and identify supported next steps and missing evidence. Do not invent pricing, timelines, or terms.`;
+    }
+    return '';
+  })();
+  const latestDraft = detail?.message?.direction === 'outbound' && detail?.message?.delivery_status === 'manual_pending'
+    ? { message: detail.message, conversation: detail.conversation }
+    : Array.isArray(detail?.messages) && detail?.conversation
+      ? (() => { const message = [...detail.messages].reverse().find((row) => row.direction === 'outbound' && row.delivery_status === 'manual_pending' && !row.sent_at); return message ? { message, conversation: detail.conversation } : null; })()
+      : null;
+  const prepareOutreachDraft = async () => {
+    if (!draftRequestKey.current) draftRequestKey.current = `outreach-${window.crypto?.randomUUID?.() || Date.now()}`;
+    if (!busyRef.current) {
+      busyRef.current = true; setBusy(true); setError(''); setNotice('');
+      try {
+        const result = await api.post(`/communications/outreach/${encodeURIComponent(projectId)}`, {
+          contact_id: contactId,
+          channel: 'email',
+          ...(selectedEmailTemplate ? { template_id: selectedEmailTemplate.id } : {}),
+          ...(String(fields.subject || '').trim() ? { subject: String(fields.subject).trim() } : {}),
+          ...(String(fields.messageBody || '').trim() ? { body: String(fields.messageBody).trim() } : {}),
+          context: { purpose: String(fields.outreachPurpose || 'Project introduction').trim() },
+          draft_only: true,
+          mark_manual_sent: false,
+          idempotency_key: draftRequestKey.current,
+        });
+        setDetail(result); setNotice('Email draft saved. No message was sent.'); draftRequestKey.current = null;
+        await refresh();
+      } catch (requestError) { setError(requestError?.message || 'The draft was not saved.'); }
+      finally { busyRef.current = false; setBusy(false); }
+    }
+  };
+  const dispatchDraft = async () => {
+    if (!latestDraft || !deliveryReadiness?.reviewed_admin_send_available || !isAdmin) return;
+    const email = selectedContact?.email || detail?.contact?.email;
+    if (!window.confirm(`Send this reviewed email to ${email || 'the verified contact'}? This will contact an external recipient.`)) return;
+    if (busyRef.current) return;
+    busyRef.current = true; setBusy(true); setError(''); setNotice('');
+    try {
+      const result = await api.post(`/communications/conversations/${encodeURIComponent(latestDraft.conversation.id)}/drafts/${encodeURIComponent(latestDraft.message.id)}/dispatch`, {
+        confirmed: true,
+        idempotency_key: `reviewed-email-${latestDraft.message.id}`,
+      });
+      setDetail(result);
+      const status = result?.message?.delivery_status;
+      setNotice(status === 'delivered' ? 'The provider confirmed delivery.' : status === 'sent' ? 'The provider accepted the email; inbox delivery is not confirmed.' : 'The provider did not confirm delivery. Check communication history before retrying.');
+      await refresh();
+    } catch (requestError) { setError(requestError?.message || 'Email delivery could not be confirmed. Check communication history before retrying.'); }
+    finally { busyRef.current = false; setBusy(false); }
+  };
   return (
     <section className="panel" aria-label={config.title}>
       <div className="panel-header">
         <div><h2 className="panel-title">{config.title}</h2>
           <p className="muted-text">{demoMode ? 'Local demonstration with synthetic, process-local data.' : 'Uses the configured backend; unavailable features stay unavailable.'}</p>
         </div>
-        <button className="secondary-btn" type="button" onClick={refresh} disabled={loading || busy}>Refresh</button>
+        <div className="business-module-actions business-module-header-actions">
+          {assistantPrompt && <button className="secondary-btn" type="button" onClick={() => onAskAssistant?.(assistantPrompt)}>Continue with AI</button>}
+          <button className="secondary-btn" type="button" onClick={refresh} disabled={loading || busy}>Refresh</button>
+        </div>
       </div>
-      {module === 'communications' && <p role="note">Preparation and manual confirmation only. No real email or platform message is sent.</p>}
+      {module === 'communications' && <p role="note">Drafts are never sent during preparation. External delivery is available only when the server and organization gates permit it and an Admin explicitly confirms.</p>}
       {module === 'knowledge' && <p role="note">{demoMode ? 'Demo documents are read-only synthetic records.' : 'Files remain in private organization storage. Only approved, successfully processed versions are downloadable or available to assistant retrieval.'}</p>}
       {module === 'followups' && <p role="note">Reminder acknowledgement, notification read, and escalation resolution are separate actions. Live scheduling is disabled.</p>}
       {module === 'proposals' && <p role="note">Pricing decisions require the explicit review capability. Proposal acceptance does not close a deal.</p>}
@@ -306,26 +386,39 @@ export default function BusinessModulePage({ module, api, currentUser, demoMode 
 
       {module === 'communications' && canManage && <div className="business-module-actions">
         <h3>Contact and communication actions</h3>
+        <p role="status">{deliveryReadiness?.message || 'Email delivery status is unavailable. Draft preparation remains available; delivery capability could not be verified.'}</p>
+        {deliveryReadiness?.organization_automatic_mode && <p className="muted-text">Organization policy permits automatic email for eligible operations. Draft preparation below still does not send.</p>}
         <label htmlFor="contact-name">Contact name</label><input id="contact-name" value={fields.contactName || ''} onChange={setField('contactName')} maxLength={200} />
         <label htmlFor="contact-email">Contact email (optional)</label><input id="contact-email" type="email" value={fields.contactEmail || ''} onChange={setField('contactEmail')} />
         <button type="button" disabled={busy || !projectId || !(fields.contactName || '').trim()} onClick={() => perform('/contacts', { project_id: projectId, name: fields.contactName.trim(), email: fields.contactEmail || undefined })}>Create contact</button>
+        {!demoMode && <><label htmlFor="outreach-contact">Authorized project contact</label><select id="outreach-contact" value={fields.contactId || ''} onChange={setField('contactId')}><option value="">Select a contact</option>{projectContacts.map((contact) => <option key={contact.id} value={contact.id}>{contact.name}{contact.email ? ` · ${contact.email}` : ''}{contact.is_verified ? ' · verified' : ' · unverified'}{contact.opted_out ? ' · opted out' : ''}</option>)}</select></>}
+        {selectedContact && <p role="note">Recipient status: {selectedContact.is_verified && selectedContact.email ? `verified (${selectedContact.email})` : 'email is missing or unverified'}{selectedContact.opted_out ? ' · contact opted out' : ''}</p>}
         {selected && sections.Contacts?.records.some((item) => item.id === selected.id) && <>
           <button type="button" disabled={busy} onClick={() => perform(`/contacts/${encodeURIComponent(selected.id)}`, { is_verified: true }, 'patch')}>Verify selected contact</button>
           <button type="button" disabled={busy} onClick={() => perform(`/contacts/${encodeURIComponent(selected.id)}`, { opted_out: true }, 'patch')}>Opt selected contact out</button>
         </>}
-        {sections.Templates?.records[0] && <button type="button" disabled={busy} onClick={() => perform(`/templates/${encodeURIComponent(sections.Templates.records[0].id)}/preview`, { project_id: projectId, contact_id: contactId, context: { contact_name: fields.contactName || 'Synthetic contact' } })}>Preview first available template</button>}
+        <label htmlFor="outreach-template">Email template</label><select id="outreach-template" value={fields.templateId || ''} onChange={setField('templateId')}><option value="">Write a custom draft</option>{activeEmailTemplates.map((template) => <option key={template.id} value={template.id}>{template.name} · v{template.version || 1}</option>)}</select>
+        {selectedEmailTemplate && <button type="button" disabled={busy || !contactId} onClick={async () => {
+          setError(''); setNotice('');
+          try { const preview = await api.post(`/templates/${encodeURIComponent(selectedEmailTemplate.id)}/preview`, { project_id: projectId, contact_id: contactId, context: { contact_name: selectedContact?.name || fields.contactName || '' } }); setFields((current) => ({ ...current, subject: preview.rendered_subject || '', messageBody: preview.rendered_body || '' })); setNotice(`Previewed ${selectedEmailTemplate.name} v${preview.version}. Review and edit before saving.`); }
+          catch (requestError) { setError(requestError?.message || 'Template preview failed.'); }
+        }}>Preview selected template</button>}
         {currentUser?.role === 'admin' && <>
           <h4>Create template</h4><label htmlFor="template-name">Template name</label><input id="template-name" value={fields.templateName || ''} onChange={setField('templateName')} maxLength={150} />
+          <label htmlFor="template-subject">Template subject</label><input id="template-subject" value={fields.templateSubject || ''} onChange={setField('templateSubject')} maxLength={300} />
           <label htmlFor="template-body">Template body</label><textarea id="template-body" value={fields.templateBody || ''} onChange={setField('templateBody')} maxLength={8000} />
-          <button type="button" disabled={busy || !(fields.templateName || '').trim() || !(fields.templateBody || '').trim()} onClick={() => perform('/templates', { name: fields.templateName.trim(), template_type: 'introduction', channel: 'email', body_template: fields.templateBody, requires_approved_knowledge: true, is_active: true })}>Save template</button>
+          <button type="button" disabled={busy || !(fields.templateName || '').trim() || !(fields.templateBody || '').trim()} onClick={() => perform('/templates', { name: fields.templateName.trim(), template_type: 'introduction', channel: 'email', subject_template: fields.templateSubject || undefined, body_template: fields.templateBody, requires_approved_knowledge: true, is_active: true })}>Save template</button>
         </>}
         {selected && sections.Conversations?.records.some((item) => item.id === selected.id) && <>
           <label htmlFor="conversation-message">Manual conversation message</label><textarea id="conversation-message" value={fields.conversationMessage || ''} onChange={setField('conversationMessage')} maxLength={4000} />
           <button type="button" disabled={busy || !(fields.conversationMessage || '').trim()} onClick={() => perform(`/communications/conversations/${encodeURIComponent(selected.id)}/messages`, { channel: 'email', message_kind: 'manual_log', body: fields.conversationMessage.trim(), mark_manual_sent: false, idempotency_key: `local-message-${Date.now()}` })}>Prepare conversation message</button>
         </>}
-        <label htmlFor="outreach-body">Message body for preparation</label><textarea id="outreach-body" value={fields.messageBody || ''} onChange={setField('messageBody')} maxLength={4000} />
-        <button type="button" disabled={busy || !contactId || !(fields.messageBody || '').trim()} onClick={() => perform(`/communications/outreach/${encodeURIComponent(projectId)}`, { contact_id: contactId, channel: 'email', body: fields.messageBody.trim(), mark_manual_sent: false, idempotency_key: `local-${Date.now()}` })}>{demoMode ? 'Prepare synthetic outreach' : 'Prepare communication'}</button>
-        <p role="note">Requests are prepared with manual-send confirmation false. No external provider is configured for delivery from this runtime.</p>
+        <label htmlFor="outreach-purpose">Purpose</label><input id="outreach-purpose" value={fields.outreachPurpose || ''} onChange={setField('outreachPurpose')} maxLength={500} placeholder="e.g. introduce relevant services" />
+        <label htmlFor="outreach-subject">Email subject</label><input id="outreach-subject" value={fields.subject || ''} onChange={setField('subject')} maxLength={300} />
+        <label htmlFor="outreach-body">Email draft body</label><textarea id="outreach-body" value={fields.messageBody || ''} onChange={setField('messageBody')} maxLength={12000} />
+        <button type="button" disabled={busy || !projectId || !contactId || (!selectedEmailTemplate && !(fields.messageBody || '').trim()) || Boolean(selectedContact?.opted_out)} onClick={prepareOutreachDraft}>{demoMode ? 'Prepare synthetic email draft' : 'Save email draft for review'}</button>
+        <p role="note">Saving a draft never sends an email. Provider delivery requires a verified recipient, enabled server configuration and explicit Admin confirmation.</p>
+        {latestDraft && <section aria-label="Saved email draft"><h4>Saved draft</h4><p>Recipient: {latestDraft.conversation?.id ? (selectedContact?.email || detail?.contact?.email || 'see authorized contact record') : 'unavailable'}</p><p>Subject: {latestDraft.message.subject || 'Not specified'}</p><p>Status: {latestDraft.message.delivery_status}</p><button type="button" disabled={busy || !isAdmin || !deliveryReadiness?.reviewed_admin_send_available || !(selectedContact?.is_verified || detail?.contact?.is_verified) || Boolean(selectedContact?.opted_out || detail?.contact?.opted_out)} onClick={dispatchDraft}>Send reviewed email</button></section>}
       </div>}
 
       {module === 'followups' && canManage && <div className="business-module-actions">

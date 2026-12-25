@@ -1300,11 +1300,11 @@ class AgentDomainActions:
             return {"available": False, "items": [], "message": "This contact has opted out. No draft was created."}
         from ..business_ops.models import OutreachRequest
         response = service.trigger_outreach(arguments.opportunity_reference, OutreachRequest(
-            contact_id=contact.id, channel=CommunicationChannel.MANUAL,
+            contact_id=contact.id, channel=CommunicationChannel.EMAIL,
             template_id=template.id if template else None, subject=arguments.subject,
             body=arguments.body, context={"purpose": arguments.purpose},
             idempotency_key=f"agent-outreach:{hashlib.sha256((context.organization_id + ':' + idempotency_key).encode()).hexdigest()}",
-            mark_manual_sent=False,
+            mark_manual_sent=False, draft_only=True,
         ), actor_user_id=context.user_id)
         if response.message.delivery_status != DeliveryStatus.MANUAL_PENDING or response.message.sent_at is not None:
             raise RuntimeError("The communication service did not confirm draft-only status.")
@@ -1354,8 +1354,9 @@ class AgentDomainActions:
             idempotency_key=f"agent-email-dispatch:{hashlib.sha256((context.organization_id + ':' + idempotency_key).encode()).hexdigest()}",
             mark_manual_sent=False,
         )
-        response = service.send_conversation_message(
-            detail.conversation.id, payload, actor_user_id=context.user_id,
+        response = service.dispatch_reviewed_email_draft(
+            detail.conversation.id, draft.id, confirmed=True,
+            idempotency_key=payload.idempotency_key, actor_user_id=context.user_id,
         )
         status_value = str(getattr(response.message.delivery_status, "value", response.message.delivery_status))
         if status_value not in {DeliveryStatus.SENT.value, DeliveryStatus.DELIVERED.value}:

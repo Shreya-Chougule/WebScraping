@@ -93,7 +93,7 @@ export default function NotificationsPage({
         if (!result || typeof result.enabled !== 'boolean') throw new Error('Email preference response was invalid.');
         if (active) { setEmailPreference(result.enabled); setEmailPreferenceError(''); }
       })
-      .catch(() => { if (active) setEmailPreferenceError('Email preferences are unavailable until the reviewed database migration is activated.'); });
+      .catch(() => { if (active) setEmailPreferenceError('Your email notification preference could not be loaded. Refresh and try again; contact an administrator if the problem continues.'); });
     return () => { active = false; };
   }, [api, demoMode]);
 

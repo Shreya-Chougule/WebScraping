@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 
 from backend.auth import require_authenticated
 from backend.src.platforms.router import get_platform_opportunity_repository, get_qualification_semantic_provider, router
+from backend.src.platforms.opportunity_repository import OpportunityConflictError
 from backend.src.chat.provider import GenerationResult
 from backend.src.platforms.qualification import APPROVED_WEIGHTS
 
@@ -22,6 +23,7 @@ class FakeOpportunityRepository:
     def __init__(self):
         self.config = None
         self.writes = []
+        self.manual_requests = {}
         self.association = {
             "id": ASSOCIATION, "organization_id": ORG,
             "canonical_project_id": CANONICAL,
@@ -82,6 +84,28 @@ class FakeOpportunityRepository:
         })
         return dict(self.association)
 
+    def manually_approve_opportunity(self, **kwargs):
+        prior = self.manual_requests.get(kwargs["idempotency_key"])
+        if prior is not None:
+            if prior["association_id"] != kwargs["association_id"] or prior["justification"] != kwargs["justification"]:
+                raise OpportunityConflictError("Manual approval idempotency conflict.")
+            return dict(self.association)
+        if self.association.get("qualifying_status") != "pending":
+            raise OpportunityConflictError("Manual approval is no longer pending.")
+        self.manual_requests[kwargs["idempotency_key"]] = dict(kwargs)
+        self.writes.append(("manual_approve", kwargs))
+        self.association.update({
+            "eligibility_status": "eligible",
+            "qualifying_status": "approved",
+            "qualification_score": None,
+            "qualification_method": "manual",
+            "manual_approval_reason": kwargs["justification"],
+            "manual_approved_by": ADMIN,
+            "manual_approved_at": "2026-12-25T09:00:00+00:00",
+            "workflow_status": "open",
+        })
+        return dict(self.association)
+
     def list_qualification_history(self, association_id, *, limit=50, offset=0):
         if association_id != ASSOCIATION:
             return []
@@ -126,6 +150,7 @@ def test_admin_lists_private_intakes_and_config_is_org_scoped():
     assert client.get("/platforms/qualification/config").json() == {
         "configuration": None,
         "configuration_write_available": False,
+        "manual_approval_available": False,
     }
 
 
@@ -207,6 +232,101 @@ def test_enabled_config_uses_atomic_versioned_persistence(monkeypatch):
     assert call["eligibility_status"] == "eligible"
     assert call["score"] is None
     assert response.json()["association"]["qualifying_status"] == "pending"
+
+
+def test_manual_approval_is_gated_admin_scoped_and_does_not_create_score(monkeypatch):
+    monkeypatch.setenv("QUALIFICATION_ATOMIC_RPC_ENABLED", "true")
+    monkeypatch.setenv("MANUAL_QUALIFICATION_APPROVAL_ENABLED", "true")
+    repo = FakeOpportunityRepository()
+    repo.association.update({"eligibility_status": "eligible", "workflow_status": "open"})
+    client, repo = _client(repo=repo)
+    response = client.post(
+        f"/platforms/associations/{ASSOCIATION}/qualification/manual-approve",
+        json={
+            "justification": "Verified scope fits our services; Admin review accepts missing client evidence.",
+            "confirmed": True,
+            "idempotency_key": "manual-approval-0001",
+        },
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["qualification_persisted"] is True
+    assert body["decision_source"] == "admin_manual_approval"
+    assert body["association"]["qualifying_status"] == "approved"
+    assert body["association"]["qualification_method"] == "manual"
+    assert body["association"]["qualification_score"] is None
+    assert body["association"]["manual_approved_by"] == ADMIN
+    assert body["association"]["manual_approval_reason"].startswith("Verified scope")
+    assert repo.writes == [("manual_approve", {
+        "association_id": ASSOCIATION,
+        "justification": "Verified scope fits our services; Admin review accepts missing client evidence.",
+        "confirmed": True,
+        "idempotency_key": "manual-approval-0001",
+    })]
+    replay = client.post(
+        f"/platforms/associations/{ASSOCIATION}/qualification/manual-approve",
+        json={
+            "justification": "Verified scope fits our services; Admin review accepts missing client evidence.",
+            "confirmed": True,
+            "idempotency_key": "manual-approval-0001",
+        },
+    )
+    assert replay.status_code == 200
+    assert replay.json()["association"]["qualification_score"] is None
+    assert len([call for call in repo.writes if call[0] == "manual_approve"]) == 1
+    changed_replay = client.post(
+        f"/platforms/associations/{ASSOCIATION}/qualification/manual-approve",
+        json={
+            "justification": "Changed rationale with a valid length but different payload.",
+            "confirmed": True,
+            "idempotency_key": "manual-approval-0001",
+        },
+    )
+    assert changed_replay.status_code == 409
+
+
+def test_manual_approval_rejects_disabled_gate_viewer_ineligible_closed_and_expired(monkeypatch):
+    monkeypatch.setenv("QUALIFICATION_ATOMIC_RPC_ENABLED", "true")
+    monkeypatch.setenv("MANUAL_QUALIFICATION_APPROVAL_ENABLED", "false")
+    payload = {
+        "justification": "Verified scope fits our services; Admin review accepts missing client evidence.",
+        "confirmed": True,
+        "idempotency_key": "manual-approval-0002",
+    }
+    client, repo = _client()
+    route = f"/platforms/associations/{ASSOCIATION}/qualification/manual-approve"
+    assert client.post(route, json=payload).status_code == 503
+    assert repo.writes == []
+    monkeypatch.setenv("MANUAL_QUALIFICATION_APPROVAL_ENABLED", "true")
+    viewer, viewer_repo = _client("viewer")
+    assert viewer.post(route, json=payload).status_code == 403
+    assert viewer_repo.writes == []
+
+    repo.association.update({"eligibility_status": "ineligible", "workflow_status": "open"})
+    assert client.post(route, json=payload).status_code == 409
+    repo.association.update({"eligibility_status": "eligible", "workflow_status": "closed"})
+    assert client.post(route, json=payload).status_code == 409
+    repo.association.update({"workflow_status": "open"})
+    repo.project["deadline"] = (date.today() - timedelta(days=2)).isoformat()
+    assert client.post(route, json=payload).status_code == 409
+    assert not any(call[0] == "manual_approve" for call in repo.writes)
+
+
+def test_manual_approval_requires_explicit_confirmation_and_meaningful_rationale(monkeypatch):
+    monkeypatch.setenv("QUALIFICATION_ATOMIC_RPC_ENABLED", "true")
+    monkeypatch.setenv("MANUAL_QUALIFICATION_APPROVAL_ENABLED", "true")
+    client, repo = _client()
+    route = f"/platforms/associations/{ASSOCIATION}/qualification/manual-approve"
+    short = client.post(route, json={
+        "justification": "Not enough.", "confirmed": True, "idempotency_key": "manual-short-01",
+    })
+    unconfirmed = client.post(route, json={
+        "justification": "This is a sufficiently detailed synthetic business rationale.",
+        "confirmed": False, "idempotency_key": "manual-confirm-01",
+    })
+    assert short.status_code == 422
+    assert unconfirmed.status_code == 422
+    assert repo.writes == []
 
 
 def _manual_payload(*, names=None, key="evidence-completion-0001"):
